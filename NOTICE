@@ -70,4 +70,15 @@ Qwen/Qwen3.6-35B-A3B, and from the packed-weight repackagings named in the
 README's License section. Those source repositories are distributed under the
 Apache License, Version 2.0.
 
+Optional Muse Glimmer server
+-----------------------------
+The Muse build integrates a pinned revision of NInfer-all
+(https://github.com/iamwavecut/ninfer-all), distributed under the Apache
+License, Version 2.0. The upstream source is fetched separately by the build
+and retains its license and dependency notices. No model weights are included.
+
+The embedded Muse WebUI derives from the existing WebUI in this repository.
+Its unmodified Outfit font files are distributed under the SIL Open Font
+License, Version 1.1; see tools/v100/webui/native/web-src/fonts/OFL.txt.
+
 Vendored dependencies retain their own license files under third_party/.

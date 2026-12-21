@@ -8,6 +8,8 @@ alternative artifacts of the same family. The launcher defaults to **MTP3**.
 Based on [Neroued/ninfer](https://github.com/Neroued/ninfer) and
 [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100).
 
+[Muse Glimmer 1.5 (v4) on V100 Duo: build and run](docs/muse-glimmer-v100-duo.md)
+
 ## Models
 
 Download the `.ninfer` artifact, not the source checkpoint or raw GGUF:
@@ -133,6 +135,40 @@ for agent in pi codex claude; do
     -pg "$tokens,8" --warmup 0 -r 3 -o json
 done
 ```
+
+## Muse Glimmer 1.5 (K8V4, 1M capacity)
+
+December 21, 2026: the native WebUI and API share the same loopback HTTP server. Measurements use the 2026-12-20.10+9454cece13c9+duo-muse SM70 build, CUDA 12.9, 2 × V100-SXM2 16 GB, TP2 peer-write, 3:7 MLP split, host-resident token embeddings, K8V4, 1,048,576-token capacity, 512-token prefill chunks, one slot, and DFlash2 (four drafts).
+Vision stayed loaded. Each row is one greedy streaming request with thinking disabled
+and 256 output tokens. A fresh prompt carries a new identifier near its start; the
+model is already resident. Repeats use the identical request and report actual prefix
+hits without clearing cache. No other traffic was included in the recorded samples.
+
+| Run | Input tokens | Output tokens | Cached tokens | First SSE text | Prefill | Decode |
+|---|---:|---:|---:|---:|---:|---:|
+| Fresh prompt | 2,195 | 256 | 0 | 1.88 s | 1,201.3 tok/s | 48.3 tok/s |
+| Repeated prompt | 2,195 | 256 | 2,186 | 0.12 s | 143.2 tok/s | 49.6 tok/s |
+| Fresh prompt | 8,357 | 256 | 162 | 5.62 s | 1,475.0 tok/s | 45.3 tok/s |
+| Repeated prompt | 8,357 | 256 | 8,348 | 0.13 s | 141.7 tok/s | 45.3 tok/s |
+| Fresh prompt | 32,924 | 256 | 162 | 22.48 s | 1,463.2 tok/s | 43.0 tok/s |
+| Fresh prompt | 65,688 | 256 | 162 | 47.65 s | 1,378.9 tok/s | 41.8 tok/s |
+
+First text is client-observed time to the first nonempty SSE content chunk over
+loopback, excluding model load. Prefill and decode rates are deltas of engine token
+counters divided by the corresponding engine time, not wall-clock throughput. For
+cached repeats only newly computed prefill tokens appear in the prefill rate.
+Sampled peak memory was 14,225 / 14,059 MiB (GPU 0/1), with sampled
+utilization peaks of 89% / 100% (not necessarily simultaneous).
+After startup nvidia-smi reported 1,941 / 2,097 MiB free. A separate online PNG
+test identified blue; the drafter accepted 10/12 proposals for that test.
+
+**Capacity is not an occupied-context benchmark.** The server allocates and reports
+1,048,576 tokens for input and output together. The longest measured text input here
+was **65,688 tokens**; a million-token input was not processed.
+The 1M default applies to Muse when K8V4 is selected, not to FP16 or Qwen.
+See [benchmark evidence](eval/results/muse-k8v4-1m/text-streaming.json),
+[release checks](eval/results/muse-k8v4-1m/release-checks.json), and the
+[native run recipe](docs/muse-glimmer-v100-duo.md#two-v100-sxm2-16-gb-cards).
 
 ## Startup Profiles
 

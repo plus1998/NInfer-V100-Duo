@@ -6,6 +6,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_dir=$(cd -- "${script_dir}/../.." && pwd)
 
 readonly executable="${repo_dir}/build-v100-duo/apps/ninfer-serve"
+readonly muse_executable="${repo_dir}/build-v100-duo/muse-glimmer-sm70/bin/ninfer-serve-muse"
 readonly runtime_lib_dir="${repo_dir}/build/_deps/install/lib"
 readonly cuda_lib_dir=/usr/local/cuda-12.8/lib64
 
@@ -13,13 +14,20 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<EOF
 usage: ${BASH_SOURCE[0]} model=PATH [draft-tokens=N] [proposal-head=optimized|full] [ninfer-serve options]
 
-Starts the HTTP server with the dual-V100 production defaults:
+Muse Glimmer v4 uses the separate SM70 backend built by tools/v100/build-muse.sh.
+It defaults to TP2 with direct peer writes, 32768 tokens for FP16 KV, one request,
+and drafting off. With --kv-dtype k8v4, the default is 1048576 tokens (1M),
+512-token chunks, 3:7 MLP split and host embeddings; override --max-context
+to use a smaller window. Use draft-tokens=N (1..15) to enable Muse DFlash2.
+The Qwen defaults below and --lm-head-draft do not apply to Muse.
+
+Starts the HTTP server with the dual-V100 Qwen defaults:
   --tp 2 --devices 0,1 --max-context 180224 --prefill-chunk 4096 --kv-dtype int8
   --spec mtp --draft-tokens 3 --lm-head-draft
   --max-concurrency 1 --host 127.0.0.1 --port 8080
 
 model=PATH, draft-tokens=N and proposal-head=... are read from the leading key=value arguments.
-draft-tokens defaults to 3 and takes any MTP window in 1..5. Throughput and completions depend
+For Qwen only, draft-tokens defaults to 3 and takes any MTP window in 1..5. Throughput and completions depend
 on the artifact and window; see README.md for the measured MTP3/4/5 results.
 Any remaining arguments are passed to ninfer-serve after these defaults and therefore override them.
 
@@ -55,6 +63,8 @@ fi
 artifact=
 draft_tokens=3
 proposal_head=optimized
+proposal_given=false
+draft_given=false
 while [[ $# -gt 0 && "${1}" == ?*=?* ]]; do
     key=${1%%=*}
     value=${1#*=}
@@ -62,35 +72,77 @@ while [[ $# -gt 0 && "${1}" == ?*=?* ]]; do
         model)
             artifact=${value} ;;
         draft-tokens)
-            if [[ ! "${value}" =~ ^[1-5]$ ]]; then
-                echo "draft-tokens=N must be an integer in 1..5 (see --help)" >&2
+            if [[ ! "${value}" =~ ^([1-9]|1[0-5])$ ]]; then
+                echo "draft-tokens=N must be an integer in 1..15 (Qwen: 1..5)" >&2
                 exit 2
             fi
-            draft_tokens=${value} ;;
+            draft_tokens=${value}; draft_given=true ;;
         proposal-head)
             if [[ "${value}" != full && "${value}" != optimized ]]; then
                 echo "proposal-head must be full or optimized (see --help)" >&2
                 exit 2
             fi
-            proposal_head=${value} ;;
+            proposal_head=${value}; proposal_given=true ;;
         *)
             break ;;
     esac
     shift
 done
-readonly artifact draft_tokens proposal_head
+readonly artifact draft_tokens proposal_head draft_given proposal_given
 if [[ -z "${artifact}" ]]; then
     echo "first argument must be model=PATH (see --help)" >&2
     exit 2
 fi
 
+if [[ ! -f "${artifact}" ]]; then
+    echo "V100 Duo artifact is missing: ${artifact}" >&2
+    exit 1
+fi
+
+# The legacy engine cannot parse v4. The native Muse backend verifies the
+# component architecture, SM70 devices and peer access before loading weights.
+if cmp -s -n 8 -- "${artifact}" <(printf 'NINFER\0\4'); then
+    if "$proposal_given"; then
+        echo "proposal-head applies to Qwen only; Muse uses its own head" >&2
+        exit 2
+    fi
+    if [[ ! -x "${muse_executable}" ]]; then
+        echo "Muse v4 backend is missing; build it with tools/v100/build-muse.sh" >&2
+        exit 1
+    fi
+    muse_spec=(--spec none)
+    if "$draft_given"; then muse_spec=(--spec dflash2 --draft-tokens "${draft_tokens}"); fi
+    muse_context=32768
+    selected_kv=fp16
+    requested_context=
+    muse_profile=()
+    args=("$@")
+    for ((i=0; i+1<${#args[@]}; i++)); do
+        case "${args[i]}" in
+            --kv-dtype) selected_kv=${args[i+1]} ;;
+            --max-context) requested_context=${args[i+1]} ;;
+        esac
+    done
+    if [[ "$selected_kv" == k8v4 ]]; then
+        muse_context=1048576
+        case "${requested_context,,}" in
+            ""|1048576|1024k|1m)
+                muse_profile=(--prefill-chunk 512 --tensor-split 3,7 --embedding-residency host) ;;
+        esac
+    fi
+    exec "${muse_executable}" "${artifact}" \
+        --devices 0,1 --tensor-parallel --tensor-parallel-transport peer-write \
+        --max-context "$muse_context" --kv-dtype fp16 --max-concurrency 1 \
+        "${muse_profile[@]}" "${muse_spec[@]}" --host 127.0.0.1 --port 8080 \
+        "$@"
+fi
+if (( draft_tokens > 5 )); then
+    echo "Qwen draft-tokens=N must be an integer in 1..5 (see --help)" >&2
+    exit 2
+fi
 if [[ ! -x "${executable}" ]]; then
     echo "ninfer executable is missing: ${executable}" >&2
     echo "build it with tools/v100/build.sh" >&2
-    exit 1
-fi
-if [[ ! -f "${artifact}" ]]; then
-    echo "V100 Duo artifact is missing: ${artifact}" >&2
     exit 1
 fi
 

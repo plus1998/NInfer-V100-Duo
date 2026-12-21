@@ -1,0 +1,97 @@
+# Muse Glimmer 1.5 on V100 Duo
+
+Muse uses the v4 artifact ABI and a separate native SM70 backend. The original
+Qwen v2/v3 backend, its kernels, web UI and launch defaults are unchanged. This
+is not a conversion to a Qwen artifact or a CPU fallback: Muse divides Q/KV and
+MLP weights across the two cards and exchanges the partial sums via CUDA peer
+access. The executable refuses non-Muse artifacts, anything other than two
+SM70 devices, and a host-memory tensor transport.
+
+## Build
+
+On Linux x86_64, use a CUDA 12.8 or 12.9 development toolkit (12.9 by default),
+CMake ≥3.28, a C/C++ toolchain, Ninja, Meson, NASM, Zlib and Zstd development
+packages. Standard command-line dependencies include Python 3.11+, curl, patch,
+flock and tar. The build doesn't install system packages or change the original
+Qwen executable.
+
+    tools/v100/build-muse.sh
+
+The script verifies the pinned [NInfer-all 2026-12-20.10 source
+archive](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-20.10),
+applies the Duo device/artifact guard and fixes upstream's explicit Muse peer
+transport validation, verifies the media dependency archives
+pinned by upstream, compiles only for SM70, and relinks the native WebUI
+and host monitor into the separate backend inside build-v100-duo. See the
+[native WebUI build notes](../tools/v100/webui/native/README.md). Use NINFER_MUSE_NVCC for a different CUDA toolkit path
+and NINFER_MUSE_BUILD_JOBS to limit build parallelism. The upstream source and
+its third-party licenses remain in the versioned source directory.
+
+## Run
+
+Use the single v4 .ninfer file from
+[WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all)
+as the model, not a GGUF or a source checkpoint. The artifact's published
+SHA-256 is 6bebf193df6808a0d0d500f57deab196e4d1cd323c0e10bf76e2d8201deb934d.
+
+    tools/v100/ninfer-v100-duo.sh \
+      model="$HOME/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer"
+
+The launcher selects the backend by the artifact header. Defaults for Muse are
+two devices (0,1), peer-write transport, FP16 KV with 32,768 context, one
+request and drafting off. Selecting --kv-dtype k8v4 changes the default
+context to 1,048,576 tokens, with 512-token prefill chunks, a 3:7 MLP split,
+and host-resident token embeddings. Other KV profiles and Qwen are unchanged.
+An explicit --max-context still overrides the default.
+
+The default listener is 127.0.0.1:8080. GET / serves the embedded WebUI.
+GET /health and GET /v1/models report the server/model; POST
+/v1/chat/completions is the OpenAI-compatible generation endpoint. The normal Qwen options and server
+remain on the original v2/v3 path.
+
+The existing draft-tokens=N option explicitly enables the artifact's DFlash2
+drafter (1–15 for this artifact). The Qwen-only proposal-head option is rejected.
+Other explicit Muse options, including max context and port, go to the native
+backend. An explicit peer-read transport is also supported; host/auto
+transport is rejected instead of silently using host RAM. Vision, added
+contexts and alternative profiles need their own memory/correctness tests on
+two 16 GB cards.
+
+### Two V100-SXM2 16 GB cards
+
+To enable the on-GPU vision tower and use four DFlash2 drafts per round, run the
+original entry point as follows (text-only without draft remains the default):
+
+    tools/v100/ninfer-v100-duo.sh \
+      model="$HOME/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer" \
+      draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512
+
+This keeps the HTTP listener on loopback. Use an authorized private proxy
+(Tailscale Serve) or an SSH tunnel rather than binding an unauthenticated
+server to all interfaces.
+
+Reproduce the synthetic 1M-capacity text benchmark while the service is idle:
+
+    python3 -B tools/v100/webui/native/bench.py --output muse-1m.json --include-64k
+
+See [measured performance](../README.md#muse-glimmer-15-k8v4-1m-capacity).
+The flags allocate the 1M window; the benchmark does not process a
+million-token request.
+
+With the server running, pass its PID to the manual regression runner. It
+checks the actual engine identity, English and streaming Chinese generation,
+retrieval near 32K, red/blue PNG recognition, a synthetic tool-result round
+trip, and real accepted draft tokens. It also records the server’s allocations
+and simultaneous activity on both GPUs.
+
+    python3 -B tests/test_muse_v100_smoke.py --url http://127.0.0.1:8080 \
+      --pid PID --require-duo --long --near-limit --vision --draft --tools
+
+Use only the applicable options if testing a text-only profile.
+
+Earlier 32K reference: two V100-SXM2 16 GB cards, SM70/CUDA 12.9,
+direct peer writes and 32,768 context configured. The smoke passed on the locally compiled binary for
+all seven fixtures, including a 31,481-token input, two PNGs and a synthetic
+tool-result round trip. DFlash2 accepted 122/196 proposed tokens on that run.
+Both GPUs reached 100% in the same sampling window. These results cover the
+earlier 32K single-request profile, not video or concurrency.

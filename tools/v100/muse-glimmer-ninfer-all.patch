@@ -1,0 +1,110 @@
+--- a/apps/serve/main.cpp
++++ b/apps/serve/main.cpp
+@@ -4,6 +4,7 @@
+ #include "product/logging/engine_diagnostics.h"
+ #include "product/logging/logging.h"
+ #include "product/logging/startup_log.h"
++#include "runtime/engine/muse_glimmer_core.h"
+ #include "serve/dexter_server.h"
+ #include "serve/model_catalog.h"
+ #include "serve/model_registry.h"
+@@ -13,6 +14,7 @@
+ #include "serve/serve_options.h"
+ #include "serve/stop_control.h"
+ 
++#include <cuda_runtime_api.h>
+ #include <spdlog/logger.h>
+ 
+ #include <chrono>
+@@ -45,6 +47,47 @@
+ 
+ using ninfer::serve::StopControl;
+ using ninfer::serve::StopEvent;
++
++// NInfer-V100-Duo imports this backend only for the Muse v4 route. Keep the
++// target, device tier and peer contract in the binary, not just in a shell alias.
++void validate_duo_muse(const ninfer::serve::ServeOptions& options) {
++    using ninfer::TensorParallelTransport;
++    if (options.router() || !options.copies.empty() || !options.stage_layers.empty() ||
++        !options.tensor_parallel || options.devices.size() != 2 ||
++        options.devices[0] == options.devices[1]) {
++        throw std::invalid_argument("Duo Muse requires one model on exactly two CUDA devices "
++                                    "with --tensor-parallel");
++    }
++    const auto transport = options.tensor_parallel_transport;
++    if (transport != TensorParallelTransport::PeerRead &&
++        transport != TensorParallelTransport::PeerWrite) {
++        throw std::invalid_argument("Duo Muse requires peer-read or peer-write; no host fallback");
++    }
++    if (options.tensor_parallel_prompt_partials != ninfer::TensorParallelPartials::Fp32) {
++        throw std::invalid_argument("Duo Muse exchanges FP32 prompt partials over the peer link");
++    }
++    if (!ninfer::runtime::is_muse_glimmer_artifact(options.artifact_path)) {
++        throw std::invalid_argument("Duo Muse needs a local MuseGlimmerForCausalLM artifact");
++    }
++    const auto check = [](cudaError_t status, const char* action) {
++        if (status != cudaSuccess) {
++            throw std::runtime_error(std::string(action) + ": " + cudaGetErrorString(status));
++        }
++    };
++    for (const int ordinal : options.devices) {
++        cudaDeviceProp props{};
++        check(cudaGetDeviceProperties(&props, ordinal), "reading a Duo Muse device");
++        if (props.major != 7 || props.minor != 0) {
++            throw std::invalid_argument("Duo Muse requires SM70 on both devices");
++        }
++    }
++    for (std::size_t i = 0; i < 2; ++i) {
++        int access = 0;
++        check(cudaDeviceCanAccessPeer(&access, options.devices[i], options.devices[1 - i]),
++              "checking Duo Muse peer access");
++        if (!access) { throw std::invalid_argument("Duo Muse requires bidirectional CUDA peer access"); }
++    }
++}
+ 
+ // Routes console and signal events to the StopControl and withdraws an unconfirmed Ctrl+C once
+ // its window passes. Events arrive on a thread of their own (the Windows console-control thread or
+@@ -283,12 +326,18 @@
+         std::cout << ninfer::serve::serve_usage_text(argv[0]);
+         return 0;
+     }
+-    options.build_version   = std::string(NINFER_VERSION) + "+" + NINFER_BUILD_ID;
++    options.build_version   = std::string(NINFER_VERSION) + "+" + NINFER_BUILD_ID + "+duo-muse";
+     options.build_toolchain = NINFER_TOOLCHAIN;
+     if (options.version_requested) {
+         std::cout << "ninfer-serve " << options.build_version << " (" << options.build_toolchain
+                   << ")\n";
+         return 0;
++    }
++    try {
++        validate_duo_muse(options);
++    } catch (const std::exception& exception) {
++        std::cerr << "ninfer-serve-muse: " << exception.what() << '\n';
++        return 1;
+     }
+     // --log-colours on colours the statistics tokens as well as the levels; off keeps the log plain.
+     ninfer::serve::set_operational_log_colours(options.log_colours.value_or(false));
+--- a/src/runtime/engine/engine.cpp
++++ b/src/runtime/engine/engine.cpp
+@@ -291,12 +291,19 @@
+             "--tensor-attention and --invariant-attention apply to Qwen3_5ForCausalLM and "
+             "Qwen3_5MoeForCausalLM artifacts");
+     }
++    // Muse's native RankTeam already consumes this option. Allow explicit device-peer exchange
++    // here as well; the generic allowlist predates Muse tensor parallelism.
++    const bool muse_peer_transport =
++        (options.tensor_parallel_transport == TensorParallelTransport::PeerRead ||
++         options.tensor_parallel_transport == TensorParallelTransport::PeerWrite) &&
++        runtime::is_muse_glimmer_artifact(options.artifact_path);
+     if (options.tensor_parallel_transport != TensorParallelTransport::Auto &&
+         own_family_artifact(options.artifact_path) &&
+-        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
++        !runtime::is_qwen4_exp_artifact(options.artifact_path) && !muse_peer_transport) {
+         throw std::invalid_argument(
+             "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
+-            "Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
++            "Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts; Muse Glimmer supports peer-read "
++            "and peer-write");
+     }
+     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
+         own_family_artifact(options.artifact_path) &&

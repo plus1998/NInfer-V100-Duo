@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NInfer · 推理工作台</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="web/tokens.css">
+<link rel="stylesheet" href="web/components.css">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/workbench.css">
+<script>
+  // the theme before the first paint: the saved choice, else the system's
+  try {
+    const t = localStorage.getItem("ninfer.theme") ||
+      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.dataset.theme = t;
+  } catch (e) {}
+</script>
+</head>
+<body>
+<a class="workspace-skip" href="#workbench">跳到工作台</a>
+<header class="st-header workspace-top">
+  <div class="workspace-brand">
+    <img src="web/favicon.svg" alt="" width="33" height="33">
+    <span class="st-header__brand">NInfer</span>
+    <span class="workspace-brand__division"></span>
+    <span class="workspace-brand__subtitle">推理工作台</span>
+  </div>
+  <span class="st-header__spacer"></span>
+  <span class="st-pill" id="pill" data-state="connecting" role="status" aria-live="polite">
+    <span class="st-pill__dot"></span><span id="pill-text">连接中</span></span>
+  <button class="st-btn st-btn--icon workspace-theme" id="theme-btn" title="切换浅色或深色" aria-label="切换浅色或深色">
+    <svg class="st-icon" aria-hidden="true"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
+</header>
+<div class="workspace-frame">
+<aside class="workspace-rail">
+  <p class="workspace-rail__label">工作区</p>
+  <nav class="st-tabs" role="tablist" aria-label="工作台导航">
+    <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg>对话</button>
+    <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="false" data-tab="monitor">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg>运行监控</button>
+    <button class="st-tab" role="tab" id="tab-btn-about" aria-controls="view-about" aria-selected="false" data-tab="about">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-info"/></svg>关于</button>
+  </nav>
+  <div class="workspace-instance" aria-label="当前推理实例">
+    <div class="workspace-instance__eyebrow">当前实例</div>
+    <p class="workspace-instance__name" id="rail-model">正在读取模型</p>
+    <div class="workspace-instance__meta"><span id="rail-context">–</span><span id="rail-kv">–</span></div>
+    <div class="workspace-lanes" id="rail-gpus" aria-label="各卡显存"></div>
+  </div>
+</aside>
+
+<main id="workbench" tabindex="-1">
+  <!-- ============================ Chat ============================ -->
+  <section class="view view--chat" id="view-chat" role="tabpanel" aria-labelledby="tab-btn-chat">
+    <div class="chat-scroll" id="chat-scroll">
+      <div class="chat" id="chat">
+        <div class="chat-empty" id="chat-empty">
+          <div class="workspace-empty-icon" aria-hidden="true"><svg class="st-icon"><use href="web/sprite.svg#i-chat"/></svg></div>
+          <h1 class="chat-empty__title">想推理什么？</h1>
+          <p class="chat-empty__sub" id="chat-empty-sub">发送一条消息，或附上一份文本文件开始。</p>
+          <div class="workspace-starters" aria-label="填入提示示例">
+            <button type="button" data-draft-prompt="帮我提炼这份文本的关键信息与待办事项。请区分原文内容和你的推断。"><span>提炼长文</span><small>整理要点与待办</small><span aria-hidden="true" class="starter-arrow">↗</span></button>
+            <button type="button" data-draft-prompt="用具体的例子解释下面的代码，并列出需要注意的边界条件。"><span>解释代码</span><small>理解逻辑和边界</small><span aria-hidden="true" class="starter-arrow">↗</span></button>
+            <button type="button" data-draft-prompt="帮我把下面的问题拆成可以逐一验证的几步。"><span>理清思路</span><small>把复杂问题拆开</small><span aria-hidden="true" class="starter-arrow">↗</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="composer-wrap">
+      <form class="st-composer" id="composer">
+        <div class="attachments" id="attachments" hidden></div>
+        <textarea id="input" rows="2" placeholder="输入消息，或拖入文本文件…" aria-label="消息"></textarea>
+        <div class="st-composer__bar">
+          <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="附加文本文件（或拖入此处）" aria-label="附加文件">
+            <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
+          <input type="file" id="file" multiple hidden>
+          <button type="button" class="st-btn st-btn--icon" id="new-btn" title="新对话" aria-label="新对话">
+            <svg class="st-icon"><use href="web/sprite.svg#i-new-chat"/></svg></button>
+          <button type="button" class="st-btn st-btn--icon" id="export-btn" title="导出为 Markdown" aria-label="导出对话">
+            <svg class="st-icon"><use href="web/sprite.svg#i-download"/></svg></button>
+          <button type="button" class="st-btn st-btn--icon" id="sampling-btn" title="生成参数" aria-label="生成参数">
+            <svg class="st-icon"><use href="web/sprite.svg#i-settings"/></svg></button>
+          <span class="spacer"></span>
+          <span class="composer-hint" id="composer-hint"></span>
+          <button type="button" class="st-btn st-btn--secondary" id="stop-btn" hidden>
+            <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-stop"/></svg>停止</button>
+          <button type="submit" class="st-btn st-btn--primary st-btn--send" id="send-btn" aria-label="发送">
+            <svg class="st-icon"><use href="web/sprite.svg#i-send"/></svg></button>
+        </div>
+      </form>
+      <p class="workspace-foot">本地推理 · 聊天记录保存在此浏览器</p>
+    </div>
+  </section>
+
+  <!-- ============================ Monitor ============================ -->
+  <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" hidden>
+    <div class="monitor">
+      <header class="workspace-view-heading"><h1>运行监控</h1><p>查看推理速度、显卡和主机状态。</p></header>
+      <section class="mon-section">
+        <h2 class="mon-section__title">推理引擎</h2>
+        <div class="metrics" id="metrics">
+          <!-- filled by app.js: Prefill, Decode -->
+        </div>
+      </section>
+      <section class="mon-section">
+        <h2 class="mon-section__title">显卡</h2>
+        <div class="gpu-grid" id="gpus">
+          <!-- filled by app.js: one card per device -->
+        </div>
+      </section>
+      <section class="mon-section">
+        <h2 class="mon-section__title">主机</h2>
+        <div class="metrics" id="host">
+          <!-- filled by app.js: CPU load, CPU temperature, RAM -->
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- ============================ About ============================ -->
+  <section class="view view--about" id="view-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
+    <div class="about">
+      <header class="workspace-view-heading"><h1>关于工作台</h1><p>当前模型、运行环境与接入设置。</p></header>
+      <div class="st-card">
+        <span class="card-title">模型与引擎</span>
+        <dl class="facts" id="facts-engine"></dl>
+      </div>
+      <div class="st-card">
+        <span class="card-title">主机硬件</span>
+        <dl class="facts" id="facts-hw"></dl>
+      </div>
+      <div class="st-card">
+        <span class="card-title">客户端接入</span>
+        <p class="muted">支持兼容 OpenAI 或 Anthropic 接口的客户端。</p>
+        <dl class="facts" id="facts-api"></dl>
+      </div>
+      <div class="st-card">
+        <span class="card-title">偏好设置</span>
+        <div class="st-field">
+          <label class="st-label" for="api-key">API key <output>服务要求鉴权时才需要</output></label>
+          <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="未设置">
+        </div>
+        <div class="toggle-row"><span>深色模式</span>
+          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="深色模式"></button></div>
+        <p class="muted small">对话、偏好和 API 密钥仅保存在当前浏览器。</p>
+      </div>
+    </div>
+  </section>
+</main>
+</div>
+
+<!-- ============================ Sampling drawer ============================ -->
+<aside class="st-drawer" id="drawer" data-open="false" aria-label="生成参数" aria-hidden="true">
+  <div class="st-drawer__head"><span class="card-title">生成参数</span>
+    <button class="st-btn st-btn--icon" id="drawer-close" aria-label="关闭">
+      <svg class="st-icon"><use href="web/sprite.svg#i-chevron"/></svg></button></div>
+  <div class="st-drawer__body">
+    <div class="st-field">
+      <label class="st-label" for="s-thinking">推理强度 <output id="o-thinking"></output></label>
+      <div class="seg" id="s-thinking" role="radiogroup" aria-label="推理强度">
+        <button type="button" role="radio" data-v="none">关闭</button><button type="button" role="radio" data-v="low">低</button>
+        <button type="button" role="radio" data-v="medium">中</button><button type="button" role="radio" data-v="xhigh">极高</button>
+      </div>
+      <span class="muted small">关闭时直接作答；更高的推理强度通常需要更长时间。</span>
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-temp">温度 <output id="o-temp"></output></label>
+      <input class="st-slider" type="range" id="s-temp" min="0" max="1.5" step="0.05">
+      <span class="muted small">0 优先选择概率最高的结果。</span>
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-topp">Top-p <output id="o-topp"></output></label>
+      <input class="st-slider" type="range" id="s-topp" min="0.05" max="1" step="0.05">
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
+      <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-max"最大输出 <output>留空则用默认值</output></label>
+      <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="默认">
+    </div>
+    <div class="st-field">
+      <label class="st-label" for="s-seed"随机种子 <output>留空则随机</output></label>
+      <input class="st-input" id="s-seed" type="number" min="1" step="1" placeholder="随机">
+    </div>
+    <div class="toggle-row"><span>显示推理过程<br><span class="muted small">流式生成时展开</span></span>
+      <button class="st-toggle" id="s-show" role="switch" aria-checked="true" aria-label="显示推理过程"></button></div>
+    <div class="drawer-actions">
+      <span class="muted small">设置从下一条消息起生效。</span>
+      <button class="st-btn st-btn--secondary" id="s-reset" type="button">恢复默认</button>
+    </div>  </div>
+</aside>
+<div class="scrim" id="scrim" hidden></div>
+<div class="st-toasts" id="toasts" aria-live="polite"></div>
+<script src="web/app.js"></script>
+</body>
+</html>
