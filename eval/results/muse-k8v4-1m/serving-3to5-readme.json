@@ -1,0 +1,401 @@
+{
+  "utc_start": "2026-12-21T17:06:34+00:00",
+  "server": "2026-12-20.10+9454cece13c9+duo-muse",
+  "model": "Muse Glimmer 1.5 30B Uncensored NVFP4",
+  "profile": {
+    "max_context": 1048576,
+    "kv": "k8v4",
+    "sliding_kv": "fp16",
+    "tensor_split": [
+      3,
+      5
+    ],
+    "prefill_chunk": 512,
+    "embedding_residency": "host",
+    "draft_tokens": 4,
+    "vision_max_merged": 512,
+    "max_concurrency": 1,
+    "scope": "single idle loopback SSE"
+  },
+  "method": {
+    "endpoint": "/completion",
+    "corpus": "Muse README fixed corpus v1",
+    "cache_prompt": false,
+    "ignore_eos": true,
+    "seed": 42,
+    "temperature": 0,
+    "timing": "per-request engine timings plus client first SSE text",
+    "gpu_sampling_seconds": 0.25
+  },
+  "prompt_token_ids_sha256": {
+    "2048": "b53a3a8cb0f22eeeb1b4dfac2078fc5dd023ef4c7d22abf9a431e8faa30891e6",
+    "16384": "639e80b0a0c3f0eeff36f54b3471649e389567fb2288cc927d022104cae30e92",
+    "30000": "a3935443698bf8ce065ea25671284a48fec63103057b51e3f50b8c9c493e1243"
+  },
+  "status": "complete",
+  "rows": [
+    {
+      "phase": "warmup",
+      "input_tokens": 2048,
+      "output_tokens": 32,
+      "cached_tokens": 0,
+      "prefill_tokens": 2048,
+      "decode_tokens": 31,
+      "chunks": 13,
+      "first_text_s": 1.25753,
+      "wall_s": 1.79088,
+      "prefill_s": 1.210183,
+      "decode_s": 0.577838,
+      "prefill_tps": 1692.3064,
+      "decode_tps": 53.6483,
+      "drafted": 45,
+      "accepted": 18,
+      "token_ids_sha256": "8c64434b72d73358dcbf4206930e58a069c7d06bdcc29cde820f5ad4b618909b",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15077,
+          "peak_util_pct": 76.0
+        },
+        "1": {
+          "peak_used_mib": 13187,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:06:36+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 2048,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 2048,
+      "decode_tokens": 256,
+      "chunks": 105,
+      "first_text_s": 1.25695,
+      "wall_s": 5.93233,
+      "prefill_s": 1.209191,
+      "decode_s": 4.719918,
+      "prefill_tps": 1693.6937,
+      "decode_tps": 54.2382,
+      "drafted": 400,
+      "accepted": 151,
+      "token_ids_sha256": "5e481e7ebf574eca8e52209087430932eecf5119930b575ff4df4932879af445",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15077,
+          "peak_util_pct": 97.0
+        },
+        "1": {
+          "peak_used_mib": 13187,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:06:44+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 2048,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 2048,
+      "decode_tokens": 256,
+      "chunks": 103,
+      "first_text_s": 1.25963,
+      "wall_s": 5.91006,
+      "prefill_s": 1.211903,
+      "decode_s": 4.694958,
+      "prefill_tps": 1689.9048,
+      "decode_tps": 54.5266,
+      "drafted": 412,
+      "accepted": 153,
+      "token_ids_sha256": "5e481e7ebf574eca8e52209087430932eecf5119930b575ff4df4932879af445",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15077,
+          "peak_util_pct": 77.0
+        },
+        "1": {
+          "peak_used_mib": 13187,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:06:51+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 2048,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 2048,
+      "decode_tokens": 256,
+      "chunks": 103,
+      "first_text_s": 1.2591,
+      "wall_s": 5.9098,
+      "prefill_s": 1.211122,
+      "decode_s": 4.695246,
+      "prefill_tps": 1690.9938,
+      "decode_tps": 54.5232,
+      "drafted": 412,
+      "accepted": 153,
+      "token_ids_sha256": "5e481e7ebf574eca8e52209087430932eecf5119930b575ff4df4932879af445",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15077,
+          "peak_util_pct": 77.0
+        },
+        "1": {
+          "peak_used_mib": 13187,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:06:58+00:00"
+    },
+    {
+      "phase": "warmup",
+      "input_tokens": 16384,
+      "output_tokens": 32,
+      "cached_tokens": 0,
+      "prefill_tokens": 16384,
+      "decode_tokens": 31,
+      "chunks": 13,
+      "first_text_s": 9.92853,
+      "wall_s": 10.50499,
+      "prefill_s": 9.865835,
+      "decode_s": 0.62307,
+      "prefill_tps": 1660.6805,
+      "decode_tps": 49.7536,
+      "drafted": 45,
+      "accepted": 18,
+      "token_ids_sha256": "8c64434b72d73358dcbf4206930e58a069c7d06bdcc29cde820f5ad4b618909b",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 78.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:07:11+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 16384,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 16384,
+      "decode_tokens": 256,
+      "chunks": 105,
+      "first_text_s": 9.94924,
+      "wall_s": 14.89698,
+      "prefill_s": 9.88653,
+      "decode_s": 4.994354,
+      "prefill_tps": 1657.2043,
+      "decode_tps": 51.2579,
+      "drafted": 418,
+      "accepted": 151,
+      "token_ids_sha256": "a0d6cdb5ca65da82569b1dcd13a2314a5a98f7f11c0d5bd6f88595634e88df59",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 78.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:07:27+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 16384,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 16384,
+      "decode_tokens": 256,
+      "chunks": 105,
+      "first_text_s": 9.96483,
+      "wall_s": 14.9138,
+      "prefill_s": 9.902555,
+      "decode_s": 4.995246,
+      "prefill_tps": 1654.5224,
+      "decode_tps": 51.2487,
+      "drafted": 418,
+      "accepted": 151,
+      "token_ids_sha256": "a0d6cdb5ca65da82569b1dcd13a2314a5a98f7f11c0d5bd6f88595634e88df59",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 78.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:07:43+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 16384,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 16384,
+      "decode_tokens": 256,
+      "chunks": 105,
+      "first_text_s": 9.98277,
+      "wall_s": 14.92978,
+      "prefill_s": 9.920083,
+      "decode_s": 4.993497,
+      "prefill_tps": 1651.5991,
+      "decode_tps": 51.2667,
+      "drafted": 418,
+      "accepted": 151,
+      "token_ids_sha256": "a0d6cdb5ca65da82569b1dcd13a2314a5a98f7f11c0d5bd6f88595634e88df59",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 78.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:08:00+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 30000,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 30000,
+      "decode_tokens": 256,
+      "chunks": 99,
+      "first_text_s": 18.93203,
+      "wall_s": 23.725,
+      "prefill_s": 18.857478,
+      "decode_s": 4.84088,
+      "prefill_tps": 1590.8808,
+      "decode_tps": 52.8829,
+      "drafted": 389,
+      "accepted": 157,
+      "token_ids_sha256": "0bd9f5836a182c99f397f45249291481552172bb85b70c448205efb84f170ac2",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 79.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:08:25+00:00"
+    },
+    {
+      "phase": "measured",
+      "input_tokens": 30000,
+      "output_tokens": 257,
+      "cached_tokens": 0,
+      "prefill_tokens": 30000,
+      "decode_tokens": 256,
+      "chunks": 99,
+      "first_text_s": 18.96806,
+      "wall_s": 23.75892,
+      "prefill_s": 18.894416,
+      "decode_s": 4.838721,
+      "prefill_tps": 1587.7707,
+      "decode_tps": 52.9065,
+      "drafted": 389,
+      "accepted": 157,
+      "token_ids_sha256": "0bd9f5836a182c99f397f45249291481552172bb85b70c448205efb84f170ac2",
+      "gpu": {
+        "0": {
+          "peak_used_mib": 15083,
+          "peak_util_pct": 79.0
+        },
+        "1": {
+          "peak_used_mib": 13193,
+          "peak_util_pct": 100.0
+        }
+      },
+      "utc": "2026-12-21T17:08:50+00:00"
+    }
+  ],
+  "means": [
+    {
+      "input_tokens": 2048,
+      "n": 3,
+      "output_tokens": 257,
+      "cached_tokens": [
+        0
+      ],
+      "greedy_token_streams_identical": true,
+      "first_text_s": 1.25856,
+      "wall_s": 5.917397,
+      "prefill_tps": 1691.530767,
+      "decode_tps": 54.429333,
+      "peak_used_mib": [
+        15077,
+        13187
+      ],
+      "draft_proposed": 1224,
+      "draft_accepted": 457
+    },
+    {
+      "input_tokens": 16384,
+      "n": 3,
+      "output_tokens": 257,
+      "cached_tokens": [
+        0
+      ],
+      "greedy_token_streams_identical": true,
+      "first_text_s": 9.965613,
+      "wall_s": 14.91352,
+      "prefill_tps": 1654.441933,
+      "decode_tps": 51.257767,
+      "peak_used_mib": [
+        15083,
+        13193
+      ],
+      "draft_proposed": 1254,
+      "draft_accepted": 453
+    },
+    {
+      "input_tokens": 30000,
+      "n": 2,
+      "output_tokens": 257,
+      "cached_tokens": [
+        0
+      ],
+      "greedy_token_streams_identical": true,
+      "first_text_s": 18.950045,
+      "wall_s": 23.74196,
+      "prefill_tps": 1589.32575,
+      "decode_tps": 52.8947,
+      "peak_used_mib": [
+        15083,
+        13193
+      ],
+      "draft_proposed": 778,
+      "draft_accepted": 314
+    }
+  ],
+  "utc_end": "2026-12-21T17:08:52+00:00",
+  "verified_build": {
+    "duo_commit": "b81f2ff9d822d9cc29b85939b267f5395654e6b1",
+    "ninfer_all_revision": "9454cece13c9f01d855e9357646e0c903c5344a5",
+    "cuda_nvcc": "12.9.86",
+    "sm": 70,
+    "gpus": "2 × Tesla V100-SXM2 16 GB, NVLink",
+    "binary_sha256": "668f570ee0faf76213a34cf833af3369fb9268c1d0f9bc5672549b84c30d224a",
+    "weight_sha256": "6bebf193df6808a0d0d500f57deab196e4d1cd323c0e10bf76e2d8201deb934d",
+    "tensor_parallel_transport": "peer-write",
+    "mlp_layout": "compatible SM70 tiled route",
+    "full_window_exercised": false,
+    "largest_input_tokens": 30000
+  }
+}
