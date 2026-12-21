@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string_view>
 
 #if defined(__CUDACC__)
 #  define MUSE_LAYOUT_HD __host__ __device__
@@ -20,6 +21,27 @@ inline constexpr int kChunk = 64;
 inline constexpr int kCodeHalf = 16;
 inline constexpr int kCodeRow = 2 * kCodeHalf;
 inline constexpr int kScaleRow = 4;
+
+enum class Mode { automatic, disabled, required, invalid };
+constexpr Mode parse_mode(const char* value) {
+    if (value == nullptr) { return Mode::automatic; }
+    if (std::string_view(value) == "0") { return Mode::disabled; }
+    if (std::string_view(value) == "1") { return Mode::required; }
+    return Mode::invalid;
+}
+
+constexpr bool eligible_profile(std::size_t ranks, bool draft_gemv_order, bool nvfp4_int8,
+                                bool fast_prefill, std::size_t prefill, std::size_t limit) {
+    return ranks == 2 && !draft_gemv_order && !nvfp4_int8 && !fast_prefill &&
+           prefill > 0 && prefill <= limit;
+}
+
+// Repacking releases its scratch before serving. Do not make a tight-memory
+// standard profile fail solely for a default speed optimization.
+constexpr bool has_staging_headroom(std::size_t available, std::size_t scratch) {
+    constexpr std::size_t spare = 64 * 1024 * 1024;
+    return available >= scratch && available - scratch >= spare;
+}
 
 MUSE_LAYOUT_HD constexpr std::size_t tile_index(int row, int chunk, int chunks) {
     return static_cast<std::size_t>(row / kRows) * chunks + chunk;

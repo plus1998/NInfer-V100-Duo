@@ -1,0 +1,52 @@
+{
+  "description": "Real default-route acceptance, separate from the Opt-in A/B timings",
+  "architecture": "sm70",
+  "gpu": "2 x V100-SXM2-16GB",
+  "default_layout_requested": true,
+  "layout_environment_override_set": false,
+  "ranks_tiled": [
+    0,
+    1
+  ],
+  "matrices_per_rank": 104,
+  "resident_extra_weight_bytes": 0,
+  "staging_bytes_by_rank": {
+    "0": 44089344,
+    "1": 105431040
+  },
+  "context_capacity_tokens": 1048576,
+  "kv_dtype": "k8v4",
+  "partition": "3:7",
+  "tp_transport": "peer-write",
+  "prefill_chunk": 512,
+  "embedding_residency": "host",
+  "dflash2_limit": 4,
+  "native_webui_https": true,
+  "https_static_assets_verified": 7,
+  "https_sse_completion_tokens": 32,
+  "monitor_gpu_count": 2,
+  "vision_correct_colors": [
+    "red",
+    "blue"
+  ],
+  "text_retrieval": {
+    "input_tokens": 31481,
+    "landmark_found": true
+  },
+  "draft_counters": {
+    "draft_tokens_total": 160,
+    "draft_accepted_tokens_total": 83
+  },
+  "dual_gpu_observation": {
+    "server_vram_mib_sorted": [
+      14026,
+      14182
+    ],
+    "peak_gpu_utilization_percent": {
+      "0": 71,
+      "1": 100
+    },
+    "simultaneous_gpu_utilization_percent_lower_of_two": 70
+  },
+  "full_1m_input_tested": false
+}

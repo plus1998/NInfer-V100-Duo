@@ -66,6 +66,21 @@ static void check(int n, int k) {
     }
     std::cout << "N=" << n << " K=" << k << " byte bijection + divisor + M=1,5,8 FP32 exact\n";
 }
+static_assert(parse_mode(nullptr) == Mode::automatic);
+static_assert(parse_mode("0") == Mode::disabled);
+static_assert(parse_mode("1") == Mode::required);
+static_assert(parse_mode("") == Mode::invalid && parse_mode("true") == Mode::invalid);
+static_assert(eligible_profile(2, false, false, false, 512, 4096));
+static_assert(!eligible_profile(1, false, false, false, 512, 4096));
+static_assert(!eligible_profile(4, false, false, false, 512, 4096));
+static_assert(!eligible_profile(2, true, false, false, 512, 4096));
+static_assert(!eligible_profile(2, false, true, false, 512, 4096));
+static_assert(!eligible_profile(2, false, false, true, 512, 4096));
+static_assert(!eligible_profile(2, false, false, false, 4097, 4096));
+static_assert(has_staging_headroom(66UL << 20, 2UL << 20));
+static_assert(!has_staging_headroom(65UL << 20, 2UL << 20));
+static_assert(!has_staging_headroom(1, 2));
+
 int main() {
     for (auto [n,k] : {std::pair{128,64},std::pair{256,192},std::pair{384,256}}) { check(n,k); }
     for (auto [n,k] : {std::pair{11776,6656},std::pair{28160,6656},

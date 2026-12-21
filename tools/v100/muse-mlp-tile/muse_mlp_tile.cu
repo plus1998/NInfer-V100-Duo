@@ -307,11 +307,15 @@ void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, Wor
 #endif
 }
 
-void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, bool probe,
-                            cudaStream_t stream) {
+namespace {
+
+std::size_t validate_tile_set(std::span<const Weight> weights) {
+#if !defined(NINFER_TIER_VOLTA)
+    throw std::invalid_argument("Muse MLP tiling was not built for Volta");
+#endif
     if (current_device_compute_capability() != 70 || !current_device_volta() ||
         weights.empty() || weights.size() % 2 != 0) {
-        throw std::invalid_argument("Muse tile A/B requires actual SM70 with matching MLP matrices");
+        throw std::invalid_argument("Muse MLP tiling requires actual SM70 with matching MLP matrices");
     }
     int current = -1;
     CUDA_CHECK(cudaGetDevice(&current));
@@ -320,7 +324,12 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
     for (const auto& w : weights) {
         const auto g = check_geometry(w);
         cudaPointerAttributes attributes{};
-        CUDA_CHECK(cudaPointerGetAttributes(&attributes, w.qdata));
+        const auto queried = cudaPointerGetAttributes(&attributes, w.qdata);
+        if (queried == cudaErrorInvalidValue) {
+            (void)cudaGetLastError();
+            throw std::invalid_argument("Muse MLP tiling needs GPU-local weight storage");
+        }
+        CUDA_CHECK(queried);
         if (attributes.type != cudaMemoryTypeDevice || attributes.device != current) {
             throw std::invalid_argument("Muse tile A/B refuses nonlocal or host weights");
         }
@@ -337,6 +346,27 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
             throw std::invalid_argument("Muse tile A/B refuses aliased matrices");
         }
     }
+    return max_scratch;
+}
+
+} // namespace
+
+bool supports_muse_mlp_tiles(std::span<const Weight> weights, bool check_headroom) {
+    std::size_t scratch = 0;
+    try {
+        scratch = validate_tile_set(weights);
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+    if (!check_headroom) { return true; }
+    std::size_t available = 0, total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&available, &total));
+    return has_staging_headroom(available, scratch);
+}
+
+void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, bool probe,
+                            cudaStream_t stream) {
+    const auto max_scratch = validate_tile_set(weights);
     DeviceBuffer scratch(max_scratch);
     for (std::size_t i = 0; i < weights.size(); ++i) {
         const auto& w = weights[i];

@@ -1,0 +1,105 @@
+diff --git a/src/models/muse_glimmer/executor.cpp b/src/models/muse_glimmer/executor.cpp
+--- a/src/models/muse_glimmer/executor.cpp
++++ b/src/models/muse_glimmer/executor.cpp
+@@ -26,11 +26,13 @@
+ #include "ops/kv_cache/row128_rotate.h"
+ #include "ops/linear/gguf/ggml_fattn.h"
+ #include "ops/linear/sm70/muse_mlp_tile.h"
++#include "ops/linear/sm70/muse_tile_layout.h"
+ #include "ops/linear/sm70/sm70_project.h"
+ 
+ #include <cuda_fp16.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdlib>
+ #include <map>
+@@ -659,30 +661,18 @@
+         if (tower) {
+             for (Media& m : media) { m.timer.emplace(device, stream); }
+         }
+-        initialize_mlp_ab();
+-    }
+-
+-    void initialize_mlp_ab() {
+-        const char* mode = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE");
+-        if (mode == nullptr || std::string_view(mode) == "0") { return; }
+-        if (std::string_view(mode) != "1" || team == nullptr || team->ranks() != 2 ||
+-            options.draft_gemv_order || options.nvfp4_int8 || options.fast_prefill ||
+-            options.prefill_chunk > ops::detail::sm70::kWideColumns) {
+-            throw std::invalid_argument("Muse tile A/B requires the standard two-card NVFP4 path");
+-        }
+-        // These rank-specific parents were separately materialized for this GPU. Nothing besides
+-        // these two Muse MLP call sites consumes them. Keep original artifact and all other ranks
+-        // and projections in their canonical layout. No additional resident GPU weight copy.
++    }
++
++    [[nodiscard]] std::vector<Weight> mlp_tile_weights() const {
++        // These rank-specific parents were separately materialized for this GPU. Only
++        // these two Muse MLP call sites consume them; other projections keep their layout.
+         std::vector<Weight> weights;
+         weights.reserve(2 * layers.size());
+         for (const auto& layer : layers) {
+             weights.push_back(layer.gate_up.weight);
+             weights.push_back(layer.down.weight);
+         }
+-        const char* probe = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE");
+-        ops::detail::sm70::prepare_muse_mlp_tiles(weights, rank, probe && std::string_view(probe) == "1",
+-                                                 stream);
+-        mlp_tiled = true;
++        return weights;
+     }
+ 
+     ~Impl() { ninfer::wait_for_stream(stream); }
+@@ -2433,6 +2423,18 @@
+ } // namespace
+ 
+ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options) {
++    namespace tile = ops::detail::sm70::muse_layout;
++    const char* mode_env = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE");
++    const auto mode = tile::parse_mode(mode_env);
++    if (mode == tile::Mode::invalid) {
++        throw std::invalid_argument("NINFER_EXPERIMENT_MUSE_MLP_TILE must be 0 or 1");
++    }
++    const bool compatible = tile::eligible_profile(
++        model.ranks(), options.draft_gemv_order, options.nvfp4_int8, options.fast_prefill,
++        options.prefill_chunk, ops::detail::sm70::kWideColumns);
++    if (mode == tile::Mode::required && !compatible) {
++        throw std::invalid_argument("Muse MLP tiling needs the standard two-card NVFP4 path");
++    }
+     if (model.ranks() <= 1) {
+         impl_ = std::make_unique<Impl>(model, device, options);
+         return;
+@@ -2453,6 +2455,31 @@
+             impl->final_tap  = impl_->final_tap;
+             peers_.push_back(std::move(impl));
+         }
++    }
++
++    if (mode == tile::Mode::disabled || !compatible) { return; }
++    const char* probe_env = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE");
++    const bool probe = probe_env && std::string_view(probe_env) == "1";
++    const bool automatic = mode == tile::Mode::automatic && !probe;
++
++    // Preflight both rank-local layouts and memory before touching either rank's weights.
++    // In automatic mode unsupported profiles retain the original reader on BOTH GPUs.
++    // Once any weight is reordered we must fail rather than dispatch the legacy reader.
++    std::array<std::vector<Weight>, 2> weights;
++    for (std::size_t r = 0; r < weights.size(); ++r) {
++        const RankBinding bind(device, r);
++        const auto& impl = r == 0 ? *impl_ : *peers_.at(r - 1);
++        weights[r] = impl.mlp_tile_weights();
++        if (!ops::detail::sm70::supports_muse_mlp_tiles(weights[r], automatic)) {
++            if (automatic) { return; }
++            throw std::invalid_argument("Muse MLP tiling requires compatible rank-local SM70 weights");
++        }
++    }
++    for (std::size_t r = 0; r < weights.size(); ++r) {
++        const RankBinding bind(device, r);
++        auto& impl = r == 0 ? *impl_ : *peers_.at(r - 1);
++        ops::detail::sm70::prepare_muse_mlp_tiles(weights[r], r, probe, impl.stream);
++        impl.mlp_tiled = true;
+     }
+ }
+ 

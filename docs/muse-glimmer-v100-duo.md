@@ -96,17 +96,22 @@ tool-result round trip. DFlash2 accepted 122/196 proposed tokens on that run.
 Both GPUs reached 100% in the same sampling window. These results cover the
 earlier 32K single-request profile, not video or concurrency.
 
-## Opt-in SM70 MLP layout A/B
+## SM70 MLP layout A/B
 
-The standard Muse projection path remains the default. The alternative targets
-the NVFP4 text model's `gate+up` and `down` projections on two V100s.
+The tiled route is enabled automatically for compatible two-V100 Muse NVFP4
+profiles. It targets the NVFP4 text model's `gate+up` and `down` projections on two V100s.
 It repacks the codes and scales byte for byte when loading the rank-local
 weights. The original artifact and FP32 divisors are unchanged. The process
 uses temporary staging (about 101 MiB on the larger shard in this profile),
 then releases it; the baseline reader and layout are not duplicated in VRAM.
 The existing BF16/FP16 Tensor Core computation and FP32 across-GPU sum are
-preserved. The opt-in rejects incompatible projection options instead of
-silently falling back.
+preserved. Both GPUs are checked before modifying any weights. Automatic mode
+retains the original route if the devices, options, rank-local weight format
+or staging headroom are incompatible. Qwen, other devices, single-device Muse,
+and nonstandard projection modes are unchanged. An explicit
+`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` selects the original route.
+An explicit `NINFER_EXPERIMENT_MUSE_MLP_TILE=1` requires tiling and reports
+incompatible settings as errors. Restart the instance after changing this setting.
 
 Run the layout test with a host C++20 compiler, no CUDA or model required:
 
@@ -144,6 +149,6 @@ warm-up, three different inputs in each workload, and one identical repeat.
 It compares output bytes and draft counters rather than comparing screenshots
 or claimed output rates. The startup probe is optional for the layout itself
 but required for the B test. GPU-timeline and sample-memory results in the
-[README](../README.md#opt-in-sm70-mlp-weight-layout-ab) came from a separate
+[README](../README.md#sm70-mlp-weight-layout-ab) came from a separate
 Nsight capture and driver sampling, not from the default HTTP benchmark timer.
 This does not establish speed at a fully occupied 1M window.

@@ -170,7 +170,7 @@ See [benchmark evidence](eval/results/muse-k8v4-1m/text-streaming.json),
 [release checks](eval/results/muse-k8v4-1m/release-checks.json), and the
 [native run recipe](docs/muse-glimmer-v100-duo.md#two-v100-sxm2-16-gb-cards).
 
-### Opt-in SM70 MLP weight-layout A/B
+### SM70 MLP weight-layout A/B
 
 December 21, 2026: same Uncensored NVFP4 v4 weights, same two V100-SXM2
 16 GB cards and 1M-capacity profile above. Variant A uses the original
@@ -195,10 +195,15 @@ projection launches were visible. Peak sampled decode memory was unchanged,
 14,230 / 14,072 MiB on GPU 0/1. B needs transient workspace at initialization,
 not a second resident weight copy.
 
-Only these short text inputs were compared. A near-full 1M window and
-multimodal performance were not compared. The tiled route remains **off by
-default**. See the [reproduction and opt-in instructions](docs/muse-glimmer-v100-duo.md#opt-in-sm70-mlp-layout-ab)
-and [summarized measurements](eval/results/muse-k8v4-1m/mlp-tile-ab.json).
+Only these short text inputs were timed. A near-full 1M window and
+multimodal performance were not timed. Tiling is now **on by default** for
+compatible two-V100 Muse NVFP4 profiles; set
+`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` to select the original route.
+A separate default-route check used 1M K8V4 capacity, real HTTPS streaming,
+two PNGs and a 31,481-token text retrieval. See the
+[reproduction and rollback instructions](docs/muse-glimmer-v100-duo.md#sm70-mlp-layout-ab),
+[performance measurements](eval/results/muse-k8v4-1m/mlp-tile-ab.json), and
+[default-route checks](eval/results/muse-k8v4-1m/mlp-tile-default-checks.json).
 
 ## Startup Profiles
 
