@@ -21,7 +21,7 @@ The script verifies the pinned [NInfer-all 2026-12-20.10 source
 archive](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-20.10),
 applies the Duo device/artifact guard and fixes upstream's explicit Muse peer
 transport validation, verifies the media dependency archives
-pinned by upstream, compiles only for SM70, and relinks the native WebUI
+pinned by upstream, installs the optional Muse MLP layout sources, compiles only for SM70, and relinks the native WebUI
 and host monitor into the separate backend inside build-v100-duo. See the
 [native WebUI build notes](../tools/v100/webui/native/README.md). Use NINFER_MUSE_NVCC for a different CUDA toolkit path
 and NINFER_MUSE_BUILD_JOBS to limit build parallelism. The upstream source and
@@ -95,3 +95,55 @@ all seven fixtures, including a 31,481-token input, two PNGs and a synthetic
 tool-result round trip. DFlash2 accepted 122/196 proposed tokens on that run.
 Both GPUs reached 100% in the same sampling window. These results cover the
 earlier 32K single-request profile, not video or concurrency.
+
+## Opt-in SM70 MLP layout A/B
+
+The standard Muse projection path remains the default. The alternative targets
+the NVFP4 text model's `gate+up` and `down` projections on two V100s.
+It repacks the codes and scales byte for byte when loading the rank-local
+weights. The original artifact and FP32 divisors are unchanged. The process
+uses temporary staging (about 101 MiB on the larger shard in this profile),
+then releases it; the baseline reader and layout are not duplicated in VRAM.
+The existing BF16/FP16 Tensor Core computation and FP32 across-GPU sum are
+preserved. The opt-in rejects incompatible projection options instead of
+silently falling back.
+
+Run the layout test with a host C++20 compiler, no CUDA or model required:
+
+    tests/test_muse_mlp_tile_layout.sh
+
+For the real-weight comparison, use the same verified artifact and native
+backend for both phases. Use **two idle V100s** and a dedicated loopback port.
+Do not run this model alongside an existing GPU replica. Start each phase in
+its own terminal. Stop only the test instance between phases; the benchmark
+script doesn't start, stop or reconfigure any process.
+
+    MODEL=/path/to/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer
+
+    # A: normal layout, sample a fresh test process.
+    NINFER_EXPERIMENT_MUSE_MLP_TILE=0 tools/v100/ninfer-v100-duo.sh \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512 \
+      --port 18093 > muse-tile-a.log 2>&1
+    # In another terminal, after /health is ready:
+    python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode A \
+      --server-log muse-tile-a.log --output muse-tile-a.json
+
+    # B: repack, with 24 fail-closed tests of real SM70 projection outputs at startup.
+    NINFER_EXPERIMENT_MUSE_MLP_TILE=1 NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE=1 \
+      tools/v100/ninfer-v100-duo.sh \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512 \
+      --port 18093 > muse-tile-b.log 2>&1
+    # In another terminal, after /health is ready:
+    python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode B \
+      --server-log muse-tile-b.log --output muse-tile-b.json
+    python3 tools/v100/bench_muse_mlp_tile.py compare muse-tile-a.json muse-tile-b.json
+
+Use fresh logs and new result paths. Check both test phases for matching engine
+settings before interpreting performance; the benchmark includes an initial
+warm-up, three different inputs in each workload, and one identical repeat.
+It compares output bytes and draft counters rather than comparing screenshots
+or claimed output rates. The startup probe is optional for the layout itself
+but required for the B test. GPU-timeline and sample-memory results in the
+[README](../README.md#opt-in-sm70-mlp-weight-layout-ab) came from a separate
+Nsight capture and driver sampling, not from the default HTTP benchmark timer.
+This does not establish speed at a fully occupied 1M window.

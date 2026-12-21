@@ -14,6 +14,7 @@ readonly source="$work/ninfer-all-$rev"
 readonly build="$work/build-sm70"
 readonly prefix="$work/build-host-tooling/prefix/usr"
 readonly patch_file="$here/muse-glimmer-ninfer-all.patch"
+readonly tile_patch="$here/muse-sm70-mlp-tile.patch"
 readonly nvcc="${NINFER_MUSE_NVCC:-/usr/local/cuda-12.9/bin/nvcc}"
 
 die() { printf 'build-muse: %s\n' "$*" >&2; exit 1; }
@@ -51,11 +52,23 @@ if [[ ! -f "$source/.duo-source-sha256" ]]; then
     printf '%s\n' "$src_sha" >"$source/.duo-source-sha256"
 fi
 [[ $(cat "$source/.duo-source-sha256") == "$src_sha" ]] || die 'unexpected source stamp'
-if patch --batch --forward --dry-run --strip=1 --directory "$source" --input "$patch_file" >/dev/null; then
-    patch --batch --forward --strip=1 --directory "$source" --input "$patch_file"
-elif ! patch --batch --reverse --dry-run --strip=1 --directory "$source" --input "$patch_file" >/dev/null; then
-    die 'the SM70 Duo profile patch does not match this pinned source'
-fi
+apply_profile_patch() {
+    local input=$1
+    if patch --batch --forward --fuzz=0 --dry-run --strip=1 --directory "$source" --input "$input" >/dev/null; then
+        patch --batch --forward --fuzz=0 --strip=1 --directory "$source" --input "$input"
+    elif ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 --directory "$source" --input "$input" >/dev/null; then
+        die "the SM70 Duo profile patch does not match pinned source: $input"
+    fi
+}
+apply_profile_patch "$patch_file"
+apply_profile_patch "$tile_patch"
+# Install standalone source modules into the pinned backend only. Preserve file
+# times on rebuilds that do not change these objects. The runtime opt-in remains off.
+for name in muse_mlp_tile.cu muse_mlp_tile.h muse_tile_layout.h; do
+    from="$here/muse-mlp-tile/$name"
+    to="$source/src/ops/linear/sm70/$name"
+    if ! cmp -s -- "$from" "$to"; then install -m 644 -- "$from" "$to"; fi
+done
 
 cmake -DNINFER_MEDIA_SOURCES_DIR="$work/media-sources" -P "$source/cmake/FetchMediaSources.cmake"
 cmake -S "$source" -B "$build" -G Ninja \

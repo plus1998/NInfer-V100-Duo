@@ -1,0 +1,211 @@
+{
+  "schema": 1,
+  "date": "2026-12-21",
+  "source": "matched dual-V100 on-device A/B; no production deployment",
+  "checkpoint": "Muse Glimmer 1.5 30B Uncensored NVFP4 v4",
+  "artifact_sha256": "6bebf193df6808a0d0d500f57deab196e4d1cd323c0e10bf76e2d8201deb934d",
+  "hardware": "2 x NVIDIA Tesla V100-SXM2 16GB",
+  "cuda": "12.9.86",
+  "sm": 70,
+  "world": 2,
+  "engine": "2026-12-20.10+9454cece13c9+duo-muse",
+  "max_context": 1048576,
+  "prefill_chunk": 512,
+  "kv": "k8v4",
+  "spec": "dflash2",
+  "draft_tokens": 4,
+  "tensor_split": [
+    3,
+    7
+  ],
+  "transport": "peer-write",
+  "embedding": "host",
+  "vision_loaded": true,
+  "single_slot": true,
+  "full_context_tested": false,
+  "output_tokens_per_request": 256,
+  "samples_per_fresh_workload": 3,
+  "samples_per_repeat_workload": 1,
+  "paired_outputs_equal": 8,
+  "paired_requests": 8,
+  "fp32_bitwise_probe_cases": 24,
+  "same_paired_draft_counts": true,
+  "max_observed_decode_memory_mib": [
+    14230,
+    14072
+  ],
+  "variants": {
+    "A": {
+      "mlp_tile_enabled": false,
+      "metrics": {
+        "code/fresh": {
+          "samples": 3,
+          "decode_tps": 91.5338,
+          "ttft_s": 0.762,
+          "decode_ms_per_round": 52.7689,
+          "acceptance": 0.9573,
+          "tokens_per_round": 4.8302,
+          "contexts": [
+            1115
+          ],
+          "cache": [
+            160
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        },
+        "code/repeat": {
+          "samples": 1,
+          "decode_tps": 90.7205,
+          "ttft_s": 0.1176,
+          "decode_ms_per_round": 53.2425,
+          "acceptance": 0.9573,
+          "tokens_per_round": 4.8302,
+          "contexts": [
+            1115
+          ],
+          "cache": [
+            1106
+          ],
+          "peak_during_decode_mib": {
+            "0": 14224.0,
+            "1": 14066.0
+          }
+        },
+        "analysis/fresh": {
+          "samples": 3,
+          "decode_tps": 78.3878,
+          "ttft_s": 3.3353,
+          "decode_ms_per_round": 53.5313,
+          "acceptance": 0.7984,
+          "tokens_per_round": 4.1967,
+          "contexts": [
+            4846
+          ],
+          "cache": [
+            160
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        },
+        "analysis/repeat": {
+          "samples": 1,
+          "decode_tps": 78.4078,
+          "ttft_s": 0.1251,
+          "decode_ms_per_round": 53.5243,
+          "acceptance": 0.7984,
+          "tokens_per_round": 4.1967,
+          "contexts": [
+            4846
+          ],
+          "cache": [
+            4837
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        }
+      },
+      "nsight": {
+        "context_tokens": 1115,
+        "output_tokens": 160,
+        "graph_launches": 34,
+        "median_target_verification_ms": 44.6657,
+        "rank1_gate_up_ms_per_target_graph": 19.3551,
+        "rank1_down_ms_per_target_graph": 12.1795,
+        "tiled_kernel_launches": 0
+      }
+    },
+    "B": {
+      "mlp_tile_enabled": true,
+      "metrics": {
+        "code/fresh": {
+          "samples": 3,
+          "decode_tps": 103.2538,
+          "ttft_s": 0.7519,
+          "decode_ms_per_round": 46.7638,
+          "acceptance": 0.9573,
+          "tokens_per_round": 4.8302,
+          "contexts": [
+            1115
+          ],
+          "cache": [
+            160
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        },
+        "code/repeat": {
+          "samples": 1,
+          "decode_tps": 102.2328,
+          "ttft_s": 0.1064,
+          "decode_ms_per_round": 47.247,
+          "acceptance": 0.9573,
+          "tokens_per_round": 4.8302,
+          "contexts": [
+            1115
+          ],
+          "cache": [
+            1106
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        },
+        "analysis/fresh": {
+          "samples": 3,
+          "decode_tps": 88.2736,
+          "ttft_s": 3.3268,
+          "decode_ms_per_round": 47.5422,
+          "acceptance": 0.7984,
+          "tokens_per_round": 4.1967,
+          "contexts": [
+            4846
+          ],
+          "cache": [
+            160
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        },
+        "analysis/repeat": {
+          "samples": 1,
+          "decode_tps": 88.2783,
+          "ttft_s": 0.1142,
+          "decode_ms_per_round": 47.5397,
+          "acceptance": 0.7984,
+          "tokens_per_round": 4.1967,
+          "contexts": [
+            4846
+          ],
+          "cache": [
+            4837
+          ],
+          "peak_during_decode_mib": {
+            "0": 14230.0,
+            "1": 14072.0
+          }
+        }
+      },
+      "nsight": {
+        "context_tokens": 1115,
+        "output_tokens": 160,
+        "graph_launches": 34,
+        "median_target_verification_ms": 38.3832,
+        "rank1_gate_up_ms_per_target_graph": 15.4933,
+        "rank1_down_ms_per_target_graph": 9.7498,
+        "tiled_kernel_launches": 7072
+      }
+    }
+  }
+}

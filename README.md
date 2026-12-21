@@ -170,6 +170,36 @@ See [benchmark evidence](eval/results/muse-k8v4-1m/text-streaming.json),
 [release checks](eval/results/muse-k8v4-1m/release-checks.json), and the
 [native run recipe](docs/muse-glimmer-v100-duo.md#two-v100-sxm2-16-gb-cards).
 
+### Opt-in SM70 MLP weight-layout A/B
+
+December 21, 2026: same Uncensored NVFP4 v4 weights, same two V100-SXM2
+16 GB cards and 1M-capacity profile above. Variant A uses the original
+projection layout; B reorders only Muse's `gate+up` and `down` matrices
+on each GPU. E2M1 codes, the original E4M3 group-16 block scales, the FP32
+divisors and the FP32 tensor-parallel reduction are unchanged.
+
+| Single-request run | Input tokens | Output tokens | Cached tokens | First SSE text A → B | Decode A → B |
+|---|---:|---:|---:|---:|---:|
+| Code, fresh (median of 3) | 1,115 | 256 | 160 | 0.762 → 0.752 s | 91.53 → 103.25 tok/s |
+| Code, repeat | 1,115 | 256 | 1,106 | 0.118 → 0.106 s | 90.72 → 102.23 tok/s |
+| Inventory review, fresh (median of 3) | 4,846 | 256 | 160 | 3.335 → 3.327 s | 78.39 → 88.27 tok/s |
+| Inventory review, repeat | 4,846 | 256 | 4,837 | 0.125 → 0.114 s | 78.41 → 88.28 tok/s |
+
+Fresh prompts still share a 160-token prefix. All eight paired greedy output
+byte streams and draft counts matched. Twenty-four real-weight projection
+checks on both ranks matched bit for bit in FP32, including 1/5/8-token
+decode, wider prefill, and a BF16-range boundary case. A separate warm
+160-output-token Nsight capture measured the median two-rank target
+verification graph at **44.67 → 38.38 ms/round**; all 7,072 expected tiled
+projection launches were visible. Peak sampled decode memory was unchanged,
+14,230 / 14,072 MiB on GPU 0/1. B needs transient workspace at initialization,
+not a second resident weight copy.
+
+Only these short text inputs were compared. A near-full 1M window and
+multimodal performance were not compared. The tiled route remains **off by
+default**. See the [reproduction and opt-in instructions](docs/muse-glimmer-v100-duo.md#opt-in-sm70-mlp-layout-ab)
+and [summarized measurements](eval/results/muse-k8v4-1m/mlp-tile-ab.json).
+
 ## Startup Profiles
 
 On **2 × 16 GB**, select a profile for the artifact and workload. Extra

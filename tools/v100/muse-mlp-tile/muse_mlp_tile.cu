@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ops/linear/sm70/muse_mlp_tile.h"
+
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "ninfer/ops/linear.h"
+#include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/sm70/muse_tile_layout.h"
+#include "ops/linear/sm70/sm70_dequantize.h"
+#include "ops/linear/sm70/sm70_epilogue.cuh"
+#include "ops/linear/sm70/sm70_gemm.cuh"
+#include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/sm70/sm70_small.cuh"
+#include "ops/linear/sm70/sm70_small.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace ninfer::ops::detail::sm70 {
+namespace {
+
+using namespace muse_layout;
+static_assert(kRows == kSmallTileRows && kChunk == kSmallChunk);
+
+// The swizzle is a value-preserving byte permutation, not a new quantizer.
+// Only code/scale planes are written; their disjoint trailing divisor plane is never touched.
+__global__ void muse_mlp_pack_tiles(const uint4* __restrict__ source_codes,
+                                   const unsigned* __restrict__ source_scales,
+                                   uint4* __restrict__ tile_codes,
+                                   unsigned* __restrict__ tile_scales, int chunks, int rows) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<std::size_t>(rows) * chunks) { return; }
+    const int row = static_cast<int>(i / chunks);
+    const int chunk = static_cast<int>(i % chunks);
+    const auto* src = source_codes + original_code_at(row, chunk, chunks) / sizeof(uint4);
+    tile_codes[code_at(row, chunk, chunks, 0) / sizeof(uint4)] = src[0];
+    tile_codes[code_at(row, chunk, chunks, 16) / sizeof(uint4)] = src[1];
+    tile_scales[scale_at(row, chunk, chunks) / sizeof(unsigned)] =
+        source_scales[original_scale_at(row, chunk, chunks) / sizeof(unsigned)];
+}
+
+struct MuseTileNvfp4Decoder : Nvfp4Decoder {
+    __device__ __forceinline__ Raw load(int row, int chunk) const {
+        const auto* p = reinterpret_cast<const uint4*>(codes + code_at(row, chunk, k / kChunk, 0));
+        return Raw{{__ldg(p), __ldg(p + kRows)},
+                   __ldg(reinterpret_cast<const unsigned*>(
+                       scales + scale_at(row, chunk, k / kChunk)))};
+    }
+};
+
+#if defined(NINFER_TIER_VOLTA)
+template <int Tiles, bool Direct, int Warps>
+__launch_bounds__(Warps * 32) __global__ void muse_mlp_tiled_projection_kernel(
+    MuseTileNvfp4Decoder decoder, int rows, const std::uint16_t* x,
+    const std::uint16_t* xb, const std::uint8_t* beyond, int k, int col0, int cols,
+    DestinationEpilogue epilogue) {
+    // Exact original FP16 HMMA, saturation correction and FP32 partial order.
+    __shared__ SmallShared<Tiles, kSmallChunk, Warps> shared;
+    const int row0 = static_cast<int>(blockIdx.x) * kRows;
+    small_tile<MuseTileNvfp4Decoder, Tiles, Direct, Warps>(
+        decoder, decoder, row0, row0, kRows, rows, rows, x, xb, beyond, k, col0, cols, shared);
+    if (threadIdx.x < 32) {
+        for (int i = static_cast<int>(threadIdx.x); i < kRows * 8 * Tiles; i += 32) {
+            const int r = i / (8 * Tiles);
+            const int c = i % (8 * Tiles);
+            if (row0 + r < rows && c < cols) { epilogue(row0 + r, col0 + c, shared.partial[0][r][c]); }
+        }
+    }
+}
+#endif
+
+// Wide Muse prefill uses the same FP16 slabs and cuBLAS/FP32 epilogue as baseline.
+// Only its nibble/scale addresses differ; it never interprets tiled storage as the disk layout.
+__global__ void muse_mlp_dequant_tiled(const std::uint8_t* __restrict__ codes,
+                                       const std::uint8_t* __restrict__ scales,
+                                       int row0, int k, __half* __restrict__ out) {
+    const int word = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (word >= k / 8) { return; }
+    const int row = row0 + static_cast<int>(blockIdx.y);
+    const int chunk = word / 8;
+    const int local = word % 8;
+    const unsigned w = __ldg(reinterpret_cast<const unsigned*>(
+        codes + code_at(row, chunk, k / kChunk, local * 4)));
+    const unsigned byte = __ldg(scales + scale_at(row, chunk, k / kChunk) + local / 2) & 0x7fu;
+    const __half2 scale = __hmul2(bits_half2((byte << 7) | (byte << 23)),
+                                 bits_half2(0x5c005c00u));
+    unsigned values[4];
+#pragma unroll
+    for (int p = 0; p != 4; ++p) {
+        const unsigned pair = (w >> (8 * p)) & 255u;
+        const unsigned lohi = pair | (pair << 12);
+        const unsigned f16 = ((lohi << 9) & 0x0e000e00u) | ((lohi << 12) & 0x80008000u);
+        const __half2 code = __hmul2(bits_half2(f16), bits_half2(0x74007400u));
+        values[p] = half2_bits(__hmul2(code, scale));
+    }
+    reinterpret_cast<uint4*>(out + static_cast<std::size_t>(blockIdx.y) * k)[word] =
+        make_uint4(values[0], values[1], values[2], values[3]);
+}
+
+Nvfp4WeightGeometry check_geometry(const Weight& w) {
+    if (w.output_rows != nullptr || w.n < kRows || w.k < kChunk) {
+        throw std::invalid_argument("Muse tile A/B requires unmodified NVFP4 matrix views");
+    }
+    return validate_nvfp4_weight(w, "Muse tile A/B", true);
+}
+
+std::size_t planes_end(const Nvfp4WeightGeometry& g) {
+    return g.scale_plane_offset + g.scale_plane_bytes;
+}
+
+void repack(const Weight& w, const Nvfp4WeightGeometry& g, DeviceBuffer& scratch,
+            cudaStream_t stream) {
+    const int chunks = w.k / kChunk;
+    const auto records = static_cast<std::size_t>(w.n) * chunks;
+    constexpr int block = 256;
+    auto* temp = static_cast<std::uint8_t*>(scratch.p);
+    muse_mlp_pack_tiles<<<static_cast<unsigned>((records + block - 1) / block), block, 0, stream>>>(
+        static_cast<const uint4*>(w.qdata), static_cast<const unsigned*>(w.scales),
+        reinterpret_cast<uint4*>(temp),
+        reinterpret_cast<unsigned*>(temp + g.scale_plane_offset), chunks, w.n);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(w.qdata), temp, g.code_plane_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(w.scales), temp + g.scale_plane_offset,
+                               g.scale_plane_bytes, cudaMemcpyDeviceToDevice, stream));
+}
+
+// Benchmark the actual rank-local matrices, with the same inputs/stream and exact FP32 results.
+// The integrity cases cover both decode paths, cuBLAS prefill, and BF16 values outside FP16.
+struct ProbeCase { int tokens; bool saturated; };
+constexpr std::array<ProbeCase, 6> kCases = {{
+    {1, false}, {5, false}, {8, false}, {33, false}, {65, false}, {5, true},
+}};
+
+struct EventPair {
+    cudaEvent_t a{}, b{};
+    EventPair() {
+        CUDA_CHECK(cudaEventCreate(&a));
+        const auto rc = cudaEventCreate(&b);
+        if (rc != cudaSuccess) { cudaEventDestroy(a); CUDA_CHECK(rc); }
+    }
+    ~EventPair() { cudaEventDestroy(a); cudaEventDestroy(b); }
+};
+
+struct Ref {
+    std::vector<float> values;
+    float median_us = 0;
+};
+
+class Probe {
+public:
+    const Weight& w;
+    cudaStream_t stream;
+    DeviceBuffer input, output;
+    WorkspaceArena arena;
+    std::array<Ref, kCases.size()> baseline;
+
+    Probe(const Weight& weight, cudaStream_t s)
+        : w(weight), stream(s), input(std::size_t(w.k) * 65 * sizeof(std::uint16_t)),
+          output(std::size_t(w.n) * 65 * sizeof(float)),
+          arena(std::max(workspace_bytes(w.n, w.k, 65), small_workspace_bytes(w.k, 65))) {}
+
+    Ref run(ProbeCase c, bool tiled) {
+        std::vector<std::uint16_t> host_x(std::size_t(w.k) * c.tokens);
+        std::uint32_t rnd = 42;
+        for (auto& h : host_x) {
+            rnd = 1664525u * rnd + 1013904223u;
+            const float f = static_cast<float>(int((rnd >> 20) & 2047u) - 1024) / 256.0f;
+            h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(f) >> 16);
+        }
+        if (c.saturated) {
+            host_x[w.k - 1] = 0x4800u;
+            host_x[std::size_t(w.k) * c.tokens - 1] = 0xc800u;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(input.p, host_x.data(), host_x.size() * 2,
+                                   cudaMemcpyHostToDevice, stream));
+        const Tensor x(input.p, DType::BF16, {w.k, c.tokens});
+        Tensor y(output.p, DType::FP32, {w.n, c.tokens});
+        const auto invoke = [&] {
+            if (tiled) { project_muse_mlp_tile(x, w, static_cast<float*>(output.p), arena, stream); }
+            else { ops::linear(x, w, y, ops::LinearPolicy::A16Only, arena, stream); }
+        };
+        invoke(); // Warm first launch, also leaves the comparison result for non-timing cases.
+        Ref r;
+        if (!c.saturated && c.tokens <= 8) {
+            for (int i = 0; i < 6; ++i) { invoke(); }
+            EventPair ev;
+            std::array<float, 9> samples{};
+            constexpr int loops = 8;
+            for (auto& us : samples) {
+                CUDA_CHECK(cudaEventRecord(ev.a, stream));
+                for (int i = 0; i < loops; ++i) { invoke(); }
+                CUDA_CHECK(cudaEventRecord(ev.b, stream));
+                CUDA_CHECK(cudaEventSynchronize(ev.b));
+                CUDA_CHECK(cudaEventElapsedTime(&us, ev.a, ev.b));
+                us *= 1000.0f / loops;
+            }
+            std::sort(samples.begin(), samples.end());
+            r.median_us = samples[samples.size() / 2];
+        }
+        r.values.resize(std::size_t(w.n) * c.tokens);
+        CUDA_CHECK(cudaMemcpyAsync(r.values.data(), output.p, r.values.size() * 4,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return r;
+    }
+
+    void reference() {
+        for (std::size_t i = 0; i < kCases.size(); ++i) { baseline[i] = run(kCases[i], false); }
+    }
+
+    void compare(std::size_t rank, const char* projection) {
+        for (std::size_t i = 0; i < kCases.size(); ++i) {
+            const auto c = kCases[i];
+            const auto test = run(c, true);
+            const auto& ref = baseline[i];
+            double maximum = 0.0;
+            std::size_t changed = 0, nonfinite = 0;
+            for (std::size_t j = 0; j < test.values.size(); ++j) {
+                const float a = ref.values[j], b = test.values[j];
+                const bool finite = std::isfinite(a) && std::isfinite(b);
+                if (!finite) { ++nonfinite; continue; }
+                changed += std::bit_cast<std::uint32_t>(a) != std::bit_cast<std::uint32_t>(b);
+                maximum = std::max(maximum, std::abs(static_cast<double>(a) - b));
+            }
+            std::fprintf(stderr,
+                "MUSE_TILE_PROBE rank=%zu projection=%s n=%d k=%d m=%d saturated=%d "
+                "a_us=%.3f b_us=%.3f changed=%zu nonfinite=%zu max_abs=%.9g\n",
+                rank, projection, w.n, w.k, c.tokens, int(c.saturated), ref.median_us,
+                test.median_us, changed, nonfinite, maximum);
+            if (changed || nonfinite) {
+                throw std::runtime_error("Muse tile A/B: numerical parity failed; refusing candidate");
+            }
+        }
+    }
+};
+
+} // namespace
+
+void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, WorkspaceArena& workspace,
+                           cudaStream_t stream) {
+    if (input.ne[0] != w.k || input.ne[1] <= 0 || input.ne[1] > kWideColumns || out == nullptr) {
+        throw std::invalid_argument("Muse tile A/B: unsupported projection shape");
+    }
+    auto scope = workspace.scope();
+    DestinationEpilogue epilogue;
+    epilogue.set[0] = Destination{nullptr, w.n, 0, 0, w.n, false, out};
+    epilogue.count = 1;
+    epilogue.factor = row_factor(w);
+    if (takes(input.ne[1])) {
+        const auto x = prepare(input, w.n, workspace, stream);
+        const auto dequantize = [&](int row, int count, __half* dst) {
+            constexpr int block = 256;
+            const dim3 grid(static_cast<unsigned>((w.k / 8 + block - 1) / block),
+                            static_cast<unsigned>(count));
+            muse_mlp_dequant_tiled<<<grid, block, 0, stream>>>(
+                static_cast<const std::uint8_t*>(w.qdata),
+                static_cast<const std::uint8_t*>(w.scales), row, w.k, dst);
+            CUDA_CHECK(cudaGetLastError());
+            return static_cast<const __half*>(dst);
+        };
+        product(x.data, Saturation{x.bf16, beyond_columns(x.data, x.k, x.tokens), x.k},
+                x.tokens, w.n, w.k, dequantize, epilogue, x.scratch, stream);
+        return;
+    }
+
+#if defined(NINFER_TIER_VOLTA)
+    const auto x = small_prepare(input, workspace, stream);
+    const auto* xb = reinterpret_cast<const std::uint16_t*>(x.bf16);
+    const auto* packed = reinterpret_cast<const std::uint16_t*>(x.data);
+    const auto decoder = MuseTileNvfp4Decoder{{
+        static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), w.k}};
+    const unsigned tiles = static_cast<unsigned>(w.n / kRows);
+    const auto launch = [&]<int Columns, bool Direct>(int first, int count) {
+        const auto issue = [&]<int Warps>() {
+            muse_mlp_tiled_projection_kernel<Columns, Direct, Warps><<<tiles, Warps * 32, 0, stream>>>(
+                decoder, w.n, Direct ? xb : packed, xb, x.beyond_chunks, w.k, first, count, epilogue);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        // Match the pinned SM70 schedule: the A/B measures layout, not a new warp tuning policy.
+        if constexpr (Columns <= 2) {
+            if (tiles < 320 && w.k / (kSmallChunk * Nvfp4Decoder::kUnroll) >= 16 * 6) {
+                issue.template operator()<16>();
+                return;
+            }
+        }
+        issue.template operator()<8>();
+    };
+    if (x.data == nullptr) {
+        launch.template operator()<1, true>(0, x.tokens);
+        return;
+    }
+    for (int first = 0; first < x.tokens; first += 32) {
+        const int count = std::min(32, x.tokens - first);
+        if (count <= 8) { launch.template operator()<1, false>(first, count); }
+        else if (count <= 16) { launch.template operator()<2, false>(first, count); }
+        else { launch.template operator()<4, false>(first, count); }
+    }
+#else
+    throw std::logic_error("Muse tile A/B was not built for Volta");
+#endif
+}
+
+void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, bool probe,
+                            cudaStream_t stream) {
+    if (current_device_compute_capability() != 70 || !current_device_volta() ||
+        weights.empty() || weights.size() % 2 != 0) {
+        throw std::invalid_argument("Muse tile A/B requires actual SM70 with matching MLP matrices");
+    }
+    int current = -1;
+    CUDA_CHECK(cudaGetDevice(&current));
+    std::size_t max_scratch = 0;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> views;
+    for (const auto& w : weights) {
+        const auto g = check_geometry(w);
+        cudaPointerAttributes attributes{};
+        CUDA_CHECK(cudaPointerGetAttributes(&attributes, w.qdata));
+        if (attributes.type != cudaMemoryTypeDevice || attributes.device != current) {
+            throw std::invalid_argument("Muse tile A/B refuses nonlocal or host weights");
+        }
+        max_scratch = std::max(max_scratch, planes_end(g));
+        const auto start = reinterpret_cast<std::uintptr_t>(w.qdata);
+        if (w.payload_bytes > std::numeric_limits<std::uintptr_t>::max() - start) {
+            throw std::invalid_argument("Muse tile A/B invalid device tensor span");
+        }
+        views.emplace_back(start, start + w.payload_bytes);
+    }
+    std::sort(views.begin(), views.end());
+    for (std::size_t i = 1; i < views.size(); ++i) {
+        if (views[i - 1].second > views[i].first) {
+            throw std::invalid_argument("Muse tile A/B refuses aliased matrices");
+        }
+    }
+    DeviceBuffer scratch(max_scratch);
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        const auto& w = weights[i];
+        if (probe && i < 2) {
+            Probe p(w, stream);
+            p.reference();
+            repack(w, check_geometry(w), scratch, stream);
+            p.compare(rank, i == 0 ? "gate_up" : "down");
+        } else {
+            repack(w, check_geometry(w), scratch, stream);
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::fprintf(stderr, "MUSE_TILE_ENABLED rank=%zu matrices=%zu scratch_bytes=%zu resident_extra=0\n",
+                 rank, weights.size(), max_scratch);
+}
+
+} // namespace ninfer::ops::detail::sm70

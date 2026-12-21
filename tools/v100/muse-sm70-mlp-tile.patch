@@ -1,0 +1,106 @@
+diff --git a/src/ops/linear/sm70/sources.cmake b/src/ops/linear/sm70/sources.cmake
+--- a/src/ops/linear/sm70/sources.cmake
++++ b/src/ops/linear/sm70/sources.cmake
+@@ -1,4 +1,5 @@
+ target_sources(ninfer_ops PRIVATE
++  "${CMAKE_CURRENT_LIST_DIR}/muse_mlp_tile.cu"
+   "${CMAKE_CURRENT_LIST_DIR}/sm70_dequantize.cu"
+   "${CMAKE_CURRENT_LIST_DIR}/sm70_gemm.cu"
+   "${CMAKE_CURRENT_LIST_DIR}/sm70_integer.cu"
+diff --git a/src/models/muse_glimmer/executor.cpp b/src/models/muse_glimmer/executor.cpp
+--- a/src/models/muse_glimmer/executor.cpp
++++ b/src/models/muse_glimmer/executor.cpp
+@@ -25,16 +25,20 @@
+ #include "ninfer/ops/weight_input.h"
+ #include "ops/kv_cache/row128_rotate.h"
+ #include "ops/linear/gguf/ggml_fattn.h"
++#include "ops/linear/sm70/muse_mlp_tile.h"
++#include "ops/linear/sm70/sm70_project.h"
+ 
+ #include <cuda_fp16.h>
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <map>
+ #include <numeric>
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -182,6 +186,7 @@
+     // (docs/muse-glimmer.md#fast-prefill).
+     static constexpr int kNarrowPassRows = 64;
+     bool prompt_routes = false;
++    bool mlp_tiled = false;
+     struct PromptRoutes {
+         Impl& impl;
+         PromptRoutes(Impl& i, int rows) : impl(i) {
+@@ -654,6 +659,30 @@
+         if (tower) {
+             for (Media& m : media) { m.timer.emplace(device, stream); }
+         }
++        initialize_mlp_ab();
++    }
++
++    void initialize_mlp_ab() {
++        const char* mode = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE");
++        if (mode == nullptr || std::string_view(mode) == "0") { return; }
++        if (std::string_view(mode) != "1" || team == nullptr || team->ranks() != 2 ||
++            options.draft_gemv_order || options.nvfp4_int8 || options.fast_prefill ||
++            options.prefill_chunk > ops::detail::sm70::kWideColumns) {
++            throw std::invalid_argument("Muse tile A/B requires the standard two-card NVFP4 path");
++        }
++        // These rank-specific parents were separately materialized for this GPU. Nothing besides
++        // these two Muse MLP call sites consumes them. Keep original artifact and all other ranks
++        // and projections in their canonical layout. No additional resident GPU weight copy.
++        std::vector<Weight> weights;
++        weights.reserve(2 * layers.size());
++        for (const auto& layer : layers) {
++            weights.push_back(layer.gate_up.weight);
++            weights.push_back(layer.down.weight);
++        }
++        const char* probe = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE");
++        ops::detail::sm70::prepare_muse_mlp_tiles(weights, rank, probe && std::string_view(probe) == "1",
++                                                 stream);
++        mlp_tiled = true;
+     }
+ 
+     ~Impl() { ninfer::wait_for_stream(stream); }
+@@ -1149,8 +1178,11 @@
+     // out FP32 [T][N] = w x for BF16 rows x [T][K].
+     // In a prompt pass under fast_prefill a block projection takes prompt_policy's route.
+     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
+-                 bool gemv_order = false) {
++                 bool gemv_order = false, bool tiled_mlp = false) {
+         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
++        if (tiled_mlp) {
++            return ops::detail::sm70::project_muse_mlp_tile(in, w.weight, out, *workspace, stream);
++        }
+         Tensor o(out, DType::FP32, {w.weight.n, t});
+         if (gemv_order && t > 1) {
+             return ops::nvfp4_decode_rows(in, w.weight, o, stream);
+@@ -1194,17 +1226,17 @@
+                 workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
+             for (int at = 0; at < t; at += kMlpRows) {
+                 const int n = std::min(kMlpRows, t - at);
+-                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order);
++                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n, gemv_order, mlp_tiled);
+                 kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
+             }
+         }
+         auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+         if (team != nullptr) {
+             // Every rank's partial of its run of the middle rows, summed in FP32 into y.
+-            project(mid, p.down, team->partial(rank), t);
++            project(mid, p.down, team->partial(rank), t, false, mlp_tiled);
+             team->exchange(rank, y, std::int64_t(t) * hidden, team->ranks());
+         } else {
+-            project(mid, p.down, y, t, gemv_order);
++            project(mid, p.down, y, t, gemv_order, mlp_tiled);
+         }
+         kernels::TailArgs a;
+         a.h         = h;
