@@ -9,9 +9,9 @@ if you want to send pictures.
 
 [Download a model](#where-to-download-models) · [See benchmark results](#benchmarks) · [Start the server](#how-to-run)
 
-![NInfer WebUI showing a sample chat, the loaded model and both GPU panels](docs/assets/webui-chat.webp)
+![NInfer WebUI Monitor tab with generation speed, both GPUs and host metrics](docs/assets/webui-chat.webp)
 
-*Built-in WebUI with an example conversation and demo data.*
+*Built-in WebUI Monitor tab with demo telemetry. See the Benchmarks section for measured results.*
 
 <a name="models"></a>
 
@@ -22,7 +22,7 @@ Download the listed `.ninfer` file, not the original weights or a GGUF file.
 | Model | Download | File to use | What it supports |
 |---|---|---|---|
 | Muse Glimmer 1.5 30B Uncensored NVFP4 (v4) | [Hugging Face](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | Text and images; DFlash2; 1M K8V4 profile. [Benchmarks](#muse-glimmer-15-30b-nvfp4) |
-| Official Qwen3.8-27B NVFP4 | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | `qwen3_8_27b_nvfp4.ninfer` | Text and images; MTP. [Benchmarks](#official-qwen38-27b-nvfp4) |
+| Qwen3.8-27B NVFP4 | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | `qwen3_8_27b_nvfp4.ninfer` | Text and images; MTP. [Benchmarks](#qwen38-27b-nvfp4) |
 | Qwen3.8-27B GSQ-RCO IQ3_S | [Hugging Face](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | `Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer` | Text and images; up to 262,144 tokens per request. |
 | Swift-1.5 Qwen3.8-27B OracleRouter NVFP4 | [Hugging Face](https://huggingface.co/kvnxiao/swift-1.5-qwen3.8-27b-orcarouter-dflash2-nvfp4-ninfer) | `swift-1.5-qwen3.8-27b-orcarouter-dflash2-nvfp4.ninfer` | Fine-tuned for text; DFlash2. |
 | Qwen3.8-27B Coder390 EfficientThink Q6_K | [Hugging Face](https://huggingface.co/nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-GGUF-NInfer) | `Qwen3.8-27B-Coder390-EfficientThink-Q6_K-MTP.ninfer` | Coding fine-tune; requires `proposal-head=full`. |
@@ -57,7 +57,7 @@ was **15,083 / 13,193 MiB** (GPU 0 / 1).
 
 <a name="nvfp4-performance"></a>
 
-### Official Qwen3.8-27B NVFP4
+### Qwen3.8-27B NVFP4
 
 | Input tokens | Context capacity | First token | Prefill | Decode | Total request |
 |---:|---:|---:|---:|---:|---:|
@@ -115,7 +115,7 @@ tools/v100/ninfer-v100-duo.sh \
 
 ### Start Qwen
 
-Use CUDA 12.8. The commands start the official NVFP4 model in text mode; see
+Use CUDA 12.8. The commands start Qwen3.8-27B NVFP4 in text mode; see
 [serving options](docs/serving.md) for image prompts and other settings.
 
 ```bash
