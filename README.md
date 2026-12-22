@@ -138,6 +138,50 @@ done
 
 ## Muse Glimmer 1.5 (K8V4, 1M capacity)
 
+Measured December 21, 2026 with the Muse Glimmer 1.5 Uncensored NVFP4 v4
+artifact on **2 × V100-SXM2 16 GB**, CUDA 12.9.86, TP2 peer-write, K8V4,
+CUDA Graph and DFlash2 (four drafts). This uses a 3:5 MLP split, default
+SM70 tiling (Duo commit `b81f2ff9`), host embeddings and a 512-token prefill
+chunk. Vision stayed loaded; the measured requests were text only. Each
+point uses the fixed token corpus, one warmup and three measured
+single-request runs. Values are means; request time excludes model loading.
+
+| Input tokens | Context capacity | Prefill | Decode | Total request |
+|---:|---:|---:|---:|---:|
+| 2,048 | 1,048,576 | 1,691.5 tok/s | 54.4 tok/s | 5.917 s |
+| 16,384 | 1,048,576 | 1,654.4 tok/s | 51.3 tok/s | 14.914 s |
+
+Each run generates 257 tokens, with the first produced during prefill and
+256 counted in decode. Model stops are disabled and cached tokens were zero.
+Time to the first nonempty SSE content frame over loopback was 1.259 s and
+9.966 s, respectively.
+
+### Long occupied contexts
+
+Same 3:5 profile and timing rules, with two uncached requests and no
+discarded warmup. Each request generates 257 tokens.
+
+| Occupied prompt | First token | Prefill | Decode |
+|---:|---:|---:|---:|
+| 30,000 | 18.950 s | 1,589.3 tok/s | 52.9 tok/s |
+
+Mean total request time was 23.742 s. Peak sampled GPU memory was
+**15,083 / 13,193 MiB** (GPU 0 / 1). **1,048,576 is the configured input
+plus output capacity; 30,000 tokens is the longest measured input for 3:5.**
+
+### Reproduction
+
+With the [3:5 startup profile](#startup-profiles) running idle, run:
+
+```bash
+python3 -B tools/v100/bench_muse_1m_serving.py --output muse-1m-3to5.json
+```
+
+Input lengths match the Qwen tables, but the synthetic token corpus and
+HTTP benchmark differ. See the [per-request results](eval/results/muse-k8v4-1m/serving-3to5-readme.json).
+
+### Earlier 3:7 streaming results
+
 December 21, 2026: the native WebUI and API share the same loopback HTTP server. Measurements use the 2026-12-20.10+9454cece13c9+duo-muse SM70 build, CUDA 12.9, 2 × V100-SXM2 16 GB, TP2 peer-write, 3:7 MLP split, host-resident token embeddings, K8V4, 1,048,576-token capacity, 512-token prefill chunks, one slot, and DFlash2 (four drafts).
 Vision stayed loaded. Each row is one greedy streaming request with thinking disabled
 and 256 output tokens. A fresh prompt carries a new identifier near its start; the
@@ -205,95 +249,11 @@ two PNGs and a 31,481-token text retrieval. See the
 [performance measurements](eval/results/muse-k8v4-1m/mlp-tile-ab.json), and
 [default-route checks](eval/results/muse-k8v4-1m/mlp-tile-default-checks.json).
 
-### Serving performance: 1M, 3:5 split
-
-Measured December 21, 2026 UTC with the same Muse Glimmer 1.5 Uncensored
-NVFP4 v4 artifact and 2 × V100-SXM2 16 GB (NVLink). This is the
-`2026-12-20.10+9454cece13c9+duo-muse` SM70 build (CUDA 12.9.86) at Duo
-commit `b81f2ff9`: TP2 peer-write, 3:5 MLP, tiled projections, host token
-embeddings, 1,048,576-token K8V4 capacity (FP8 K / NVFP4 V in full
-attention, FP16 in sliding layers), 512-token prefill chunks, CUDA Graph,
-DFlash2 with four drafts and one active slot. On-GPU vision was loaded with a
-512-merged-token image limit; the timed requests were text only.
-
-The short rows match the prior Qwen benchmark's **input lengths**, not its
-token IDs or engine harness. Each is the mean of three sequential requests
-after one untimed same-shape warmup (32 output tokens). A fixed synthetic prompt
-was tokenized with Muse and sent through the native `/completion` SSE endpoint.
-Cache reuse was disabled per benchmark request and verified at zero; server
-and user caches were not cleared. Every measured request generates 257 tokens:
-one first token and 256 measured decode intervals. Stops are disabled and these
-results measure throughput, not answer quality. Greedy generated token IDs
-matched across each row's measured requests.
-
-| Input tokens | Requests | Output tokens | Cached tokens | First SSE text | Prefill | Decode | Total request |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2,048 | 3 | 257 | 0 | 1.259 s | 1,691.5 tok/s | 54.4 tok/s | 5.917 s |
-| 16,384 | 3 | 257 | 0 | 9.966 s | 1,654.4 tok/s | 51.3 tok/s | 14.914 s |
-
-#### Long occupied context
-
-Same profile and timing rules, two uncached requests with no discarded warmup
-at this length. These runs use 257 output tokens, not the Qwen long-context
-recipe's first token plus 1,024 decode tokens. The 100K, 150K and captured SDK
-workloads were not rerun against the live server.
-
-| Input tokens | Requests | Output tokens | Cached tokens | First SSE text | Prefill | Decode | Total request |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 30,000 | 2 | 257 | 0 | 18.950 s | 1,589.3 tok/s | 52.9 tok/s | 23.742 s |
-
-First SSE text is the client-observed time to the first nonempty content frame
-over loopback. Prefill and decode use the terminal event's per-request engine
-timings. Total request runs through the terminal SSE frame and excludes model
-loading. Peak sampled GPU memory used was **15,083 / 13,193 MiB**
-(GPU 0 / 1; sampled approximately every 250 ms).
-
-**Allocated capacity is 1,048,576 input and output tokens combined; the
-longest timed input was 30,000 tokens.** No near-full 1M request was run for this
-section. See the [per-request results](eval/results/muse-k8v4-1m/serving-3to5-readme.json)
-and the 3:5 startup profile below.
-
-#### Reproduction
-
-With that exact 3:5 profile loaded, run on the host only while the service is idle:
-
-```bash
-python3 -B tools/v100/bench_muse_1m_serving.py --output muse-1m-3to5.json
-```
-
-The benchmark does not start, stop or configure the service. It waits for an idle
-slot and cancels its own request if other traffic queues.
-
 ## Startup Profiles
 
 On **2 × 16 GB**, select a profile for the artifact and workload. Extra
 slots allow multiple simultaneous requests but do not make a single request
 faster. Memory headroom depends on context, prefill chunk and concurrency.
-
-**Muse Glimmer 1.5 — tested 1M K8V4 (3:5, one request, vision loaded):**
-
-Build the native SM70 backend with `tools/v100/build-muse.sh` if it is not
-already built. Use the single Muse Glimmer NVFP4 v4 `.ninfer` artifact. This
-direct invocation shows all effective settings and binds once to the loopback
-listener. Use it to start a replacement service only after the previous GPU
-instance has stopped.
-
-```bash
-MODEL=/absolute/path/to/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer
-SERVER=build-v100-duo/muse-glimmer-sm70/bin/ninfer-serve-muse
-
-env -u NINFER_EXPERIMENT_MUSE_MLP_TILE "$SERVER" "$MODEL" \
-  --devices 0,1 --tensor-parallel --tensor-parallel-transport peer-write \
-  --max-context 1048576 --kv-dtype k8v4 --max-concurrency 1 \
-  --prefill-chunk 512 --tensor-split 3,5 --embedding-residency host \
-  --spec dflash2 --draft-tokens 4 --vision --vision-max-merged 512 \
-  --host 127.0.0.1 --port 8080
-```
-
-The compatible SM70 tiled MLP route is on by default. This explicitly selects
-3:5, overriding the wrapper's 3:7 default for its 1M K8V4 profile. K8V4 and
-DFlash2 are explicit choices here; generic Muse startup defaults to FP16 KV
-with 32,768 context and no drafts. It does not change any Qwen profile.
 
 **NVFP4 — text speed (one request):**
 
@@ -380,6 +340,21 @@ tools/v100/ninfer-v100-duo.sh \
 Coder390 requires the full-vocabulary proposal head. For multiple active
 requests, the KV capacity is shared; verify free memory and reduce context or
 prefill chunk as needed.
+
+**Muse Glimmer 1.5 — 1M K8V4 (one request, Vision):**
+
+```bash
+tools/v100/ninfer-v100-duo.sh \
+  model=/absolute/path/to/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer \
+  draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,5 \
+  --max-context 1048576 --prefill-chunk 512 \
+  --max-concurrency 1 --vision --vision-max-merged 512
+```
+
+Build with `tools/v100/build-muse.sh`. The 3:5 split overrides the
+launcher's 3:7 default for 1M K8V4; host embeddings and the loopback
+listener (`127.0.0.1:8080`) are unchanged. Compatible SM70 MLP tiling is on
+by default. Stop the previous server before switching profiles.
 
 ### Adjusting to Available VRAM
 
