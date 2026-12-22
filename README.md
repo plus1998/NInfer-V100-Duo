@@ -1,14 +1,12 @@
 # NInfer V100 Duo
 
-Qwen3.8-27B inference on **2 × Tesla V100-SXM2 16 GB (NVLink)**, TP2 and
-CUDA 12.8. One build supports all four artifacts below; choose one at server
-startup. The primary artifact is the official **Qwen3.8-27B NVFP4** release
-with Text, Vision, MTP and a DFlash2 companion; the other three are
-alternative artifacts of the same family. The launcher defaults to **MTP3**.
-Based on [Neroued/ninfer](https://github.com/Neroued/ninfer) and
-[geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100).
+Run **Muse Glimmer 1.5 30B** or **Qwen3.8-27B** on **2 × Tesla V100-SXM2
+16 GB (NVLink)** with TP2. Both families use the same launcher, with a
+separate native backend for Muse.
 
-[Muse Glimmer 1.5 (v4) on V100 Duo: build and run](docs/muse-glimmer-v100-duo.md)
+Based on [Neroued/ninfer](https://github.com/Neroued/ninfer),
+[geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) and
+[iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all).
 
 ## Models
 
@@ -16,27 +14,39 @@ Download the `.ninfer` artifact, not the source checkpoint or raw GGUF:
 
 | Model | Download | Artifact filename | Features |
 |---|---|---|---|
+| Muse Glimmer 1.5 30B Uncensored NVFP4 (v4) | [Hugging Face](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | Text, Vision and DFlash2; 1M K8V4 profile |
 | Official Qwen3.8-27B NVFP4 | [Hugging Face](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) | `qwen3_8_27b_nvfp4.ninfer` | Text, Vision and MTP |
 | GSQ-RCO IQ3_S NInfer v3 | [Hugging Face](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | `Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer` | IQ3_S weights; native 262,144-token context |
 | Swift-1.5 Qwen3.8-27B OracleRouter DFlash2 NVFP4 | [Hugging Face](https://huggingface.co/kvnxiao/swift-1.5-qwen3.8-27b-orcarouter-dflash2-nvfp4-ninfer) | `swift-1.5-qwen3.8-27b-orcarouter-dflash2-nvfp4.ninfer` | Fine-tuned NVFP4 with DFlash2 |
 | Qwen3.8-27B Coder390 EfficientThink Q6_K MTP | [Hugging Face](https://huggingface.co/nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-GGUF-NInfer) | `Qwen3.8-27B-Coder390-EfficientThink-Q6_K-MTP.ninfer` | Coder fine-tune with native Q6_K weights and full-vocabulary MTP |
 
-All four load as the `qwen3.8-27b` family. The first three use an indexed
+All four Qwen artifacts load as the `qwen3.8-27b` family. The first three use an indexed
 proposal head; Coder390 requires `proposal-head=full`. Swift-1.5 and
 Coder390 are separately fine-tuned models, so their completions differ from
 the official artifact's.
 
-Build with `tools/v100/build.sh`. To start the official NVFP4 artifact:
+Build Qwen with `tools/v100/build.sh`. To start the official Qwen NVFP4 artifact:
 
 ```bash
 tools/v100/ninfer-v100-duo.sh model=/absolute/path/to/qwen3_8_27b_nvfp4.ninfer
 ```
 
-The launcher defaults to TP2 on GPUs 0/1, INT8 KV, CUDA Graph, MTP3 with the
-optimized proposal head, one active request, and `127.0.0.1:8080`. Run any
-other artifact by replacing `model=...` with **one** downloaded artifact
-path; put profile flags *after* it. Stop the previous server before
-switching models.
+For Qwen, the launcher defaults to TP2 on GPUs 0/1, INT8 KV, CUDA Graph,
+MTP3 with the optimized proposal head, one active request and `127.0.0.1:8080`.
+For another Qwen artifact, replace `model=...` with its downloaded path
+and put profile flags after it.
+
+Build Muse with `tools/v100/build-muse.sh`. To start its 1M K8V4 text profile:
+
+```bash
+tools/v100/ninfer-v100-duo.sh \
+  model=/absolute/path/to/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer \
+  draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,5
+```
+
+See [Muse build and run](docs/muse-glimmer-v100-duo.md) or
+[Startup Profiles](#startup-profiles) for the Vision-enabled profile.
+Stop the previous server before switching models.
 
 ## NVFP4 Performance
 
@@ -180,75 +190,6 @@ python3 -B tools/v100/bench_muse_1m_serving.py --output muse-1m-3to5.json
 Input lengths match the Qwen tables, but the synthetic token corpus and
 HTTP benchmark differ. See the [per-request results](eval/results/muse-k8v4-1m/serving-3to5-readme.json).
 
-### Earlier 3:7 streaming results
-
-December 21, 2026: the native WebUI and API share the same loopback HTTP server. Measurements use the 2026-12-20.10+9454cece13c9+duo-muse SM70 build, CUDA 12.9, 2 × V100-SXM2 16 GB, TP2 peer-write, 3:7 MLP split, host-resident token embeddings, K8V4, 1,048,576-token capacity, 512-token prefill chunks, one slot, and DFlash2 (four drafts).
-Vision stayed loaded. Each row is one greedy streaming request with thinking disabled
-and 256 output tokens. A fresh prompt carries a new identifier near its start; the
-model is already resident. Repeats use the identical request and report actual prefix
-hits without clearing cache. No other traffic was included in the recorded samples.
-
-| Run | Input tokens | Output tokens | Cached tokens | First SSE text | Prefill | Decode |
-|---|---:|---:|---:|---:|---:|---:|
-| Fresh prompt | 2,195 | 256 | 0 | 1.88 s | 1,201.3 tok/s | 48.3 tok/s |
-| Repeated prompt | 2,195 | 256 | 2,186 | 0.12 s | 143.2 tok/s | 49.6 tok/s |
-| Fresh prompt | 8,357 | 256 | 162 | 5.62 s | 1,475.0 tok/s | 45.3 tok/s |
-| Repeated prompt | 8,357 | 256 | 8,348 | 0.13 s | 141.7 tok/s | 45.3 tok/s |
-| Fresh prompt | 32,924 | 256 | 162 | 22.48 s | 1,463.2 tok/s | 43.0 tok/s |
-| Fresh prompt | 65,688 | 256 | 162 | 47.65 s | 1,378.9 tok/s | 41.8 tok/s |
-
-First text is client-observed time to the first nonempty SSE content chunk over
-loopback, excluding model load. Prefill and decode rates are deltas of engine token
-counters divided by the corresponding engine time, not wall-clock throughput. For
-cached repeats only newly computed prefill tokens appear in the prefill rate.
-Sampled peak memory was 14,225 / 14,059 MiB (GPU 0/1), with sampled
-utilization peaks of 89% / 100% (not necessarily simultaneous).
-After startup nvidia-smi reported 1,941 / 2,097 MiB free. A separate online PNG
-test identified blue; the drafter accepted 10/12 proposals for that test.
-
-**Capacity is not an occupied-context benchmark.** The server allocates and reports
-1,048,576 tokens for input and output together. The longest measured text input here
-was **65,688 tokens**; a million-token input was not processed.
-The 1M default applies to Muse when K8V4 is selected, not to FP16 or Qwen.
-See [benchmark evidence](eval/results/muse-k8v4-1m/text-streaming.json),
-[release checks](eval/results/muse-k8v4-1m/release-checks.json), and the
-[native run recipe](docs/muse-glimmer-v100-duo.md#two-v100-sxm2-16-gb-cards).
-
-### SM70 MLP weight-layout A/B
-
-December 21, 2026: same Uncensored NVFP4 v4 weights, same two V100-SXM2
-16 GB cards and 1M-capacity profile above. Variant A uses the original
-projection layout; B reorders only Muse's `gate+up` and `down` matrices
-on each GPU. E2M1 codes, the original E4M3 group-16 block scales, the FP32
-divisors and the FP32 tensor-parallel reduction are unchanged.
-
-| Single-request run | Input tokens | Output tokens | Cached tokens | First SSE text A → B | Decode A → B |
-|---|---:|---:|---:|---:|---:|
-| Code, fresh (median of 3) | 1,115 | 256 | 160 | 0.762 → 0.752 s | 91.53 → 103.25 tok/s |
-| Code, repeat | 1,115 | 256 | 1,106 | 0.118 → 0.106 s | 90.72 → 102.23 tok/s |
-| Inventory review, fresh (median of 3) | 4,846 | 256 | 160 | 3.335 → 3.327 s | 78.39 → 88.27 tok/s |
-| Inventory review, repeat | 4,846 | 256 | 4,837 | 0.125 → 0.114 s | 78.41 → 88.28 tok/s |
-
-Fresh prompts still share a 160-token prefix. All eight paired greedy output
-byte streams and draft counts matched. Twenty-four real-weight projection
-checks on both ranks matched bit for bit in FP32, including 1/5/8-token
-decode, wider prefill, and a BF16-range boundary case. A separate warm
-160-output-token Nsight capture measured the median two-rank target
-verification graph at **44.67 → 38.38 ms/round**; all 7,072 expected tiled
-projection launches were visible. Peak sampled decode memory was unchanged,
-14,230 / 14,072 MiB on GPU 0/1. B needs transient workspace at initialization,
-not a second resident weight copy.
-
-Only these short text inputs were timed. A near-full 1M window and
-multimodal performance were not timed. Tiling is now **on by default** for
-compatible two-V100 Muse NVFP4 profiles; set
-`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` to select the original route.
-A separate default-route check used 1M K8V4 capacity, real HTTPS streaming,
-two PNGs and a 31,481-token text retrieval. See the
-[reproduction and rollback instructions](docs/muse-glimmer-v100-duo.md#sm70-mlp-layout-ab),
-[performance measurements](eval/results/muse-k8v4-1m/mlp-tile-ab.json), and
-[default-route checks](eval/results/muse-k8v4-1m/mlp-tile-default-checks.json).
-
 ## Startup Profiles
 
 On **2 × 16 GB**, select a profile for the artifact and workload. Extra
@@ -358,6 +299,9 @@ by default. Stop the previous server before switching profiles.
 
 ### Adjusting to Available VRAM
 
+The KV pool and vision flags below apply to Qwen. See
+[Muse build and run](docs/muse-glimmer-v100-duo.md#run) for Muse options.
+
 Check **both** GPUs' free memory after startup; Vision puts more pressure on
 the primary GPU. If memory is tight, reduce the shared `--kv-capacity`, then
 lower `--prefill-chunk`, `--max-concurrency`, `--vision-max-tokens` or
@@ -377,5 +321,6 @@ combined occupied contexts, plus startup memory margin.
 
 See [serving options](docs/serving.md) and [benchmarks](bench/README.md) for
 further detail. Requirements: Linux x86_64, two V100-SXM2 GPUs with NVLink
-(16 GB tested), CUDA 12.8, CMake 3.28+, Ninja, C++20, zlib headers and
-pkg-config. Licensed under Apache 2.0.
+(16 GB tested), CMake 3.28+, Ninja and C++20. Qwen uses CUDA 12.8; Muse
+supports CUDA 12.8 or 12.9. See the build instructions for system
+dependencies. Licensed under Apache 2.0.
