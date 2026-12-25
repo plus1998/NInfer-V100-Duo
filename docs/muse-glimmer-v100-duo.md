@@ -127,7 +127,7 @@ benchmarks through an idle loopback instance, at the power limit explicitly
 chosen for the comparison:
 
     python3 tools/v100/bench_muse_decode.py --port 18093 --expected-power 300 --output muse-decode.json
-    python3 tools/v100/bench_muse_1m_serving.py --port 18093 --output muse-context.json
+    python3 tools/v100/bench_muse_1m_serving.py --port 18093 --interleaved --output muse-context.json
 
 The scripts do not change GPU power policy or start/stop the server.
 

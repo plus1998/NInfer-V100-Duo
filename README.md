@@ -60,18 +60,19 @@ aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83
 
 | Input tokens | First token | Prefill | Decode | Total request |
 |---:|---:|---:|---:|---:|
-| 2,048 | 1.253 s | 1,681.5 tok/s | 75.6 tok/s | 4.607 s |
-| 16,384 | 10.003 s | 1,646.0 tok/s | 70.7 tok/s | 13.590 s |
-| 30,000 | 19.034 s | 1,581.4 tok/s | 71.2 tok/s | 22.593 s |
+| 2,048 | 1.255 s | 1,678.4 tok/s | 75.8 tok/s | 4.602 s |
+| 16,384 | 10.005 s | 1,645.8 tok/s | 70.8 tok/s | 13.585 s |
+| 30,000 | 18.960 s | 1,587.6 tok/s | 71.3 tok/s | 22.515 s |
 
 **1,048,576 tokens is the configured input-plus-output limit.** The longest
 input measured here was **30,000 tokens**, not a fully occupied 1M window.
 The fixed-context rows average three, three and two measured runs, respectively,
-with zero cached input; measured peak GPU memory was **15,083 / 13,921 MiB**.
+with zero cached input, interleaved after warm-up; measured peak GPU memory was **15,083 / 13,921 MiB**.
 
 [Chat decode raw results](eval/results/muse-k8v4-1m/decode-300w.json) ·
 [Fixed-context raw results](eval/results/muse-k8v4-1m/serving-300w.json) ·
-[Numerical and token verification](eval/results/muse-k8v4-1m/decode-verification-300w.json) ·
+[Decode verification](eval/results/muse-k8v4-1m/decode-verification-300w.json) ·
+[Prefill verification](eval/results/muse-k8v4-1m/prefill-verification-300w.json) ·
 [Reproduce](docs/muse-glimmer-v100-duo.md#sm70-nvfp4-execution) · [Startup command](#start-muse)
 
 <a name="nvfp4-performance"></a>

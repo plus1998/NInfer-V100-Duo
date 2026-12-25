@@ -238,7 +238,11 @@ def main():
     p.add_argument("--port", default=8080, type=int)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--smoke", action="store_true", help="Only run one bounded 256-input/16-output probe")
+    p.add_argument("--interleaved", action="store_true",
+                   help="Warm every shape, then interleave the 3/3/2 fixed-context samples")
     args = p.parse_args()
+    if args.smoke and args.interleaved:
+        p.error("--smoke and --interleaved are mutually exclusive")
     b = native.Bench(args.port)
     model, version = expected_profile(b)
     shapes = ((256, 0, 1),) if args.smoke else SHAPES
@@ -256,17 +260,29 @@ def main():
         tmp = args.output.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         tmp.replace(args.output)
+    if args.interleaved:
+        schedule = [(goal, "warmup", 32) for goal, _, _ in shapes]
+        schedule += [(goal, "measured", OUTPUT_TOKENS)
+                     for goal in (2048, 16384, 30000, 30000, 16384, 2048, 2048, 16384)]
+        report["method"].update(request_order="interleaved", measured_pause_seconds=0.3,
+                                warmup_tokens_per_shape=32)
+    else:
+        schedule = [(goal, phase, 16 if args.smoke else 32 if phase == "warmup" else OUTPUT_TOKENS)
+                    for goal, warmups, reps in shapes
+                    for phase in ["warmup"] * warmups + ["measured"] * reps]
     save()
     try:
-        for goal, warmups, reps in shapes:
-            for phase in ["warmup"] * warmups + ["measured"] * reps:
-                count = 16 if args.smoke else 32 if phase == "warmup" else OUTPUT_TOKENS
-                row = run_when_idle(b, model, inputs[goal], count, phase)
-                report["rows"].append(row)
-                report["means"] = aggregates(report["rows"], inputs)
-                print(json.dumps({k: row[k] for k in ("phase","input_tokens","output_tokens","cached_tokens",
-                      "first_text_s","prefill_tps","decode_tps","wall_s","accepted","drafted")}), flush=True)
-                save()
+        for goal, phase, count in schedule:
+            row = run_when_idle(b, model, inputs[goal], count, phase)
+            report["rows"].append(row)
+            report["means"] = aggregates(report["rows"], inputs)
+            print(json.dumps({k: row[k] for k in ("phase","input_tokens","output_tokens","cached_tokens",
+                  "first_text_s","prefill_tps","decode_tps","wall_s","accepted","drafted")}), flush=True)
+            save()
+            if args.interleaved:
+                if phase == "measured":
+                    time.sleep(0.3)
+            else:
                 time.sleep(1.5)
     except BaseException:
         report["status"] = "not_completed"
