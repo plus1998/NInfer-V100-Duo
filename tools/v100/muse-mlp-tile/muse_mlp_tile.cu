@@ -141,10 +141,9 @@ __launch_bounds__(Warps*32) __global__ void muse_mlp_opt_kernel(
 }
 
 
-// Compact prepared path for exact target verification. One logical K-stripe
-// per warp, with the same two-chunk prefetch, HMMA and FP32 summation sequence
-// as small_tile; use the whole CTA for the destination reduction and store.
-template <int K, int Warps,bool Fast>
+// Compact exact fallback, including BF16 values outside FP16. Preserve the
+// original two-chunk stripe, saturation correction and FP32 reduction order.
+template <int K, int Warps>
 __launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
     const std::uint8_t* __restrict__ codes,const std::uint8_t* __restrict__ scales,
     const std::uint16_t* __restrict__ x,const std::uint16_t* __restrict__ xb,
@@ -152,8 +151,7 @@ __launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
     const unsigned* __restrict__ any_saturated) {
     // The spare kernel returns before touching outputs. Saturated inputs
     // recompute the complete original path, preserving correction order.
-    if constexpr(Fast) {if(!any_saturated||*any_saturated)return;}
-    else if(any_saturated&&!*any_saturated)return;
+    if(any_saturated&&!*any_saturated)return;
     constexpr int chunks=K/kChunk;
     constexpr int U=Nvfp4Decoder::kUnroll;
     const auto block=static_cast<std::size_t>(blockIdx.x);
@@ -177,8 +175,7 @@ __launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
         for(int u=0;u<U;++u) {
             const int chunk=first+u;
             if(chunk>=chunks)break;
-            bool sat=false;
-            if constexpr(!Fast)sat=__any_sync(0xffffffffu,live&&__ldg(beyond+column*chunks+chunk)!=0);
+            const bool sat=__any_sync(0xffffffffu,live&&__ldg(beyond+column*chunks+chunk)!=0);
 #pragma unroll
             for(int g=0;g<kChunk/8;++g) {
                 const uint4 b=live?__ldg(reinterpret_cast<const uint4*>(xcol+chunk*kChunk)+g):
@@ -188,7 +185,7 @@ __launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
                 hmma884(acc[0],a[0],a[1],b.x,b.y);
                 hmma884(acc[0],a[2],a[3],b.z,b.w);
             }
-            if constexpr(!Fast)if(sat) add_saturated(dec,raw[u],xb,K,0,cols,chunk,acc);
+            if(sat) add_saturated(dec,raw[u],xb,K,0,cols,chunk,acc);
         }
     }
 #pragma unroll
@@ -207,6 +204,65 @@ __launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
         const int row=static_cast<int>(block)*kRows+r;
         const float value=(partial[0][r][c]+sum)*factor(row);
         out[static_cast<std::size_t>(c)*n+row]=value;
+    }
+}
+
+// For the common nonsaturated narrow FP32 verification product, consume one
+// raw record at a time. This retains the two-chunk *logical* K stripes and
+// each lane's exact HMMA / interwarp summation order, but shortens the live
+// quantized vectors. In particular, it avoids holding a second raw record
+// across all eight P8 groups of the first record. The separate fallback
+// still handles every BF16 overflow case without changing a single product.
+template <int K,int Warps>
+__launch_bounds__(Warps*32) __global__ void muse_mlp_narrow_fast_kernel(
+    const std::uint8_t* __restrict__ codes,const std::uint8_t* __restrict__ scales,
+    const std::uint16_t* __restrict__ x,int cols,int n,float* __restrict__ out,RowFactor factor,
+    const unsigned* __restrict__ any_saturated) {
+    if(!any_saturated||*any_saturated)return;
+    constexpr int chunks=K/kChunk, U=Nvfp4Decoder::kUnroll;
+    const auto block=static_cast<std::size_t>(blockIdx.x);
+    MuseFixedTileNvfp4Decoder<K> dec{};
+    dec.codes=codes+block*chunks*kRows*kCodeRow;
+    dec.scales=scales+block*chunks*kRows*kScaleRow;dec.k=K;
+    __shared__ float partial[Warps][kRows][8];
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    const int q=(lane>>2)&3,h=lane>>4;
+    const int column=(lane&3)+4*h;
+    const bool live=column<cols;
+    const auto* xcol=x+(live?column:0)*K;
+    float acc[8]{};
+    for(int first=warp*U;first<chunks;first+=U*Warps) {
+#pragma unroll
+        for(int u=0;u<U;++u) {
+            const int chunk=first+u;
+            if(chunk>=chunks)break;
+            const auto raw=dec.load(0,chunk);
+#pragma unroll
+            for(int g=0;g<kChunk/8;++g) {
+                const uint4 b=live?__ldg(reinterpret_cast<const uint4*>(xcol+chunk*kChunk)+g):
+                    make_uint4(0,0,0,0);
+                Fragments a;
+                dec.decode(raw,g,a);
+                hmma884(acc,a[0],a[1],b.x,b.y);
+                hmma884(acc,a[2],a[3],b.z,b.w);
+            }
+        }
+    }
+#pragma unroll
+    for(int i=0;i<8;++i) {
+        const int r=8*q+(lane&1)+(i&2)+4*h;
+        const int c=(i&4)+(lane&2)+(i&1);
+        partial[warp][r][c]=acc[i];
+    }
+    __syncthreads();
+    for(int e=threadIdx.x;e<kRows*8;e+=Warps*32) {
+        const int r=e/8,c=e%8;
+        if(c>=cols)continue;
+        float sum=0.0f;
+#pragma unroll
+        for(int w=1;w<Warps;++w)sum+=partial[w][r][c];
+        const int row=static_cast<int>(block)*kRows+r;
+        out[static_cast<std::size_t>(c)*n+row]=(partial[0][r][c]+sum)*factor(row);
     }
 }
 #endif
@@ -574,10 +630,10 @@ static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, flo
                 if(use_pack) {
                     if(out != nullptr) {
                         if(any) {
-                            muse_mlp_compact_kernel<K,Warps,true><<<tiles,Warps*32,0,stream>>>(
-                                decoder.codes,decoder.scales,plane,xb,flags,x.tokens,w.n,out,epilogue.factor,any);
+                            muse_mlp_narrow_fast_kernel<K,Warps><<<tiles,Warps*32,0,stream>>>(
+                                decoder.codes,decoder.scales,plane,x.tokens,w.n,out,epilogue.factor,any);
                         }
-                        muse_mlp_compact_kernel<K,Warps,false><<<tiles,Warps*32,0,stream>>>(
+                        muse_mlp_compact_kernel<K,Warps><<<tiles,Warps*32,0,stream>>>(
                             decoder.codes,decoder.scales,plane,xb,flags,x.tokens,w.n,out,epilogue.factor,any);
                     } else {
                         muse_mlp_opt_kernel<K,Warps,false><<<tiles,Warps*32,0,stream>>>(

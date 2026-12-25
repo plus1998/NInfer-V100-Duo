@@ -107,9 +107,10 @@ calls. Each projection keeps its original K dimension and FP32 accumulation
 order. The peer copies and joins are CUDA-graph compatible.
 
 The compatible narrow MLP path prepares BF16 activations once in P8 FP16.
-A guard detects any value beyond FP16; normal inputs take a compact kernel,
-while overflow inputs take the exact saturation-corrected path with the
-original operation order. No on-disk weight codes, scales, divisors or
+A guard detects any value beyond FP16; normal inputs take a compact kernel
+that loads one NVFP4 record at a time while keeping the two-chunk logical K
+stripe and original FP32 sum. Overflow inputs take the exact
+saturation-corrected path with the original operation order. No on-disk weight codes, scales, divisors or
 quantization are changed. Other profiles retain their existing supported
 routes, and optional head sharding is skipped when staging headroom is
 insufficient.
