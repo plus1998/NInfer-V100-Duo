@@ -40,7 +40,7 @@ inputs and settings, so this is not a head-to-head test.
 ### Muse Glimmer 1.5 30B NVFP4
 
 Two Tesla V100-SXM2 16 GB cards at **300 W power limit each**, SM70 / CUDA 12.9.86,
-Uncensored NVFP4 v4, K8V4, 3:5 tensor split, 512-token prefill chunks, host
+Uncensored NVFP4 v4, K8V4, 3:5 tensor split, 1,024-token prefill chunks (512-token numerical tiles), host
 embeddings, one request, DFlash2 K4 and CUDA graphs. Vision was loaded;
 all benchmark inputs below were text.
 
@@ -48,10 +48,10 @@ all benchmark inputs below were text.
 
 | Workload | Input tokens | Avg. first token | Avg. decode | Best measured request |
 |---|---:|---:|---:|---:|
-| Code generation | 1,115 | 0.755 s | **160.1 tok/s** | **169.5 tok/s** |
-| Analysis / inventory checklist | 4,846 | 3.046 s | 144.8 tok/s | 149.2 tok/s |
+| Code generation | 1,115 | 0.718 s | **160.4 tok/s** | **168.8 tok/s** |
+| Analysis / inventory checklist | 4,846 | 2.860 s | 145.0 tok/s | 149.1 tok/s |
 
-**149.40 tok/s aggregate** across eight requests (three distinct prompts
+**149.54 tok/s aggregate** across eight requests (three distinct prompts
 and one exact repeat of each workload). The average/peak columns use the three
 distinct prompts per workload, with 0–160 shared-prefix cached tokens; the
 aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83.17%).
@@ -60,14 +60,16 @@ aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83
 
 | Input tokens | First token | Prefill | Decode | Total request |
 |---:|---:|---:|---:|---:|
-| 2,048 | 1.250 s | 1,680.5 tok/s | 84.9 tok/s | 4.240 s |
-| 16,384 | 9.973 s | 1,650.3 tok/s | 80.2 tok/s | 13.134 s |
-| 30,000 | 18.893 s | 1,592.6 tok/s | 80.6 tok/s | 22.039 s |
+| 2,048 | 1.218 s | 1,725.5 tok/s | 85.2 tok/s | 4.195 s |
+| 16,384 | 9.404 s | 1,750.7 tok/s | 80.1 tok/s | 12.572 s |
+| 30,000 | 17.779 s | 1,693.0 tok/s | 80.8 tok/s | 20.917 s |
+
+**64K cold prompt:** 65,536 input tokens, 32 output tokens, 1,569.9 tok/s prefill and 41.838 s first token.
 
 **1,048,576 tokens is the configured input-plus-output limit.** The longest
-input measured here was **30,000 tokens**, not a fully occupied 1M window.
+input measured here was **65,536 tokens**, not a fully occupied 1M window.
 The fixed-context rows average three, three and two measured runs, respectively,
-with zero cached input, interleaved after warm-up; measured peak GPU memory was **15,089 / 13,927 MiB**.
+with zero cached input, interleaved after warm-up; measured peak GPU memory was **14,391 / 13,191 MiB**.
 
 [Chat decode raw results](eval/results/muse-k8v4-1m/decode-300w.json) ·
 [Fixed-context raw results](eval/results/muse-k8v4-1m/serving-300w.json) ·
@@ -129,7 +131,7 @@ tools/v100/build-muse.sh
 tools/v100/ninfer-v100-duo.sh \
   model=/absolute/path/to/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer \
   draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,5 \
-  --max-context 1048576 --prefill-chunk 512 \
+  --max-context 1048576 --prefill-chunk 1024 \
   --max-concurrency 1 --vision --vision-max-merged 512
 ```
 

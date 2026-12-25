@@ -207,7 +207,7 @@ script doesn't start, stop or reconfigure any process.
 
     # A: normal layout, sample a fresh test process.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=0 tools/v100/ninfer-v100-duo.sh \
-      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --prefill-chunk 512 --vision --vision-max-merged 512 \
       --port 18093 > muse-tile-a.log 2>&1
     # In another terminal, after /health is ready:
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode A \
@@ -216,7 +216,7 @@ script doesn't start, stop or reconfigure any process.
     # B: repack, with 52 fail-closed layout tests plus wide weight-reuse checks at startup.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=1 NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE=1 \
       tools/v100/ninfer-v100-duo.sh \
-      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --prefill-chunk 512 --vision --vision-max-merged 512 \
       --port 18093 > muse-tile-b.log 2>&1
     # In another terminal, after /health is ready:
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode B \

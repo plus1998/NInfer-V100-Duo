@@ -164,8 +164,11 @@ def main():
     flags=m["status"]["args"]
     kv = [flags[i+1] for i,k in enumerate(flags[:-1]) if k=="--kv-dtype"]
     assert kv and kv[-1]=="k8v4"
+    chunk = [flags[i+1] for i,k in enumerate(flags[:-1]) if k=="--prefill-chunk"]
+    draft = [flags[i+1] for i,k in enumerate(flags[:-1]) if k=="--draft-tokens"]
     receipt={"utc":datetime.now(timezone.utc).isoformat(),"context":m["max_model_len"],
-             "model":m["id"],"server":b.get("/health")["version"],"draft":4,"prefill_chunk":512,
+             "model":m["id"],"server":b.get("/health")["version"],
+             "draft":int(draft[-1]) if draft else None,"prefill_chunk":int(chunk[-1]) if chunk else None,
              "warm_definition":"same exact prompt immediately repeated, no cache forced/cleared",
              "cold_definition":"distinct prompt ID near the start. Cache hits reported; never clear user cache.",
              "status":"in_progress","rows":[]}
