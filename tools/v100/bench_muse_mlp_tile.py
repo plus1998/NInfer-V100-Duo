@@ -132,7 +132,7 @@ class TestServer:
 
 def check_probes(log, mode):
     lines = log.read_text(errors="replace").splitlines()
-    enabled = [row for row in lines if row.startswith("MUSE_TILE_ENABLED ")]
+    enabled = [row for row in lines if row.startswith("MUSE_TILE_ENABLED ") and "matrices=104 " in row]
     cases = [row for row in lines if row.startswith("MUSE_TILE_PROBE ")]
     if mode == "A":
         if enabled or cases:
@@ -147,7 +147,8 @@ def check_probes(log, mode):
     expected = {
         (rank, projection, str(m), str(saturated))
         for rank in ("0", "1") for projection in ("gate_up", "down")
-        for m, saturated in ((1, 0), (5, 0), (8, 0), (33, 0), (65, 0), (5, 1))
+        for m, saturated in ((1, 0), (5, 0), (8, 0), (33, 0), (65, 0), (5, 1),
+                             (64, 0), (127, 0), (128, 0), (129, 0), (511, 0), (512, 0), (512, 1))
     }
     if len(cases) != len(expected) or records != expected:
         raise RuntimeError("B did not complete all real-weight FP32 bitwise comparisons")

@@ -13,7 +13,10 @@
 #include "ops/linear/sm70/sm70_small.cuh"
 #include "ops/linear/sm70/sm70_small.h"
 
+#include <cublasLt.h>
 #include <algorithm>
+#include <memory>
+#include <cstdlib>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -236,6 +239,118 @@ __global__ void muse_mlp_dequant_tiled(const std::uint8_t* __restrict__ codes,
         make_uint4(values[0], values[1], values[2], values[3]);
 }
 
+// Use the existing CUDA 12.9.2 tensor-core algorithm's exact four-way K
+// partition while covering two complete, original M slabs. The remainder
+// keeps the old cuBLAS geometry. Different libraries/geometries stay on
+// the generic route rather than assuming an algorithm ID is portable.
+struct GroupedDownPlan {
+    cublasLtHandle_t lt{};
+    cublasLtMatmulDesc_t op{};
+    cublasLtMatrixLayout_t a{}, b{}, c{};
+    cublasLtMatmulAlgo_t algo{};
+    std::size_t scratch = 0;
+    bool valid = false;
+    static constexpr int k = 12544, m = 2560, n = 512;
+    GroupedDownPlan() {
+        if (cublasLtGetVersion() != 120902 || std::getenv("CUBLAS_WORKSPACE_CONFIG")) return;
+        if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return;
+        const cublasOperation_t trans = CUBLAS_OP_T;
+        if (cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA,
+                                          &trans, sizeof(trans)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&a, CUDA_R_16F, k, m, k) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&b, CUDA_R_16F, k, n, k) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, m, n, m) != CUBLAS_STATUS_SUCCESS) return;
+        if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+            CUDA_R_16F, CUDA_R_32F, CUDA_R_32F, 21, &algo) != CUBLAS_STATUS_SUCCESS) return;
+        const int tile = CUBLASLT_MATMUL_TILE_128x128, split = 4;
+        const int reduce = CUBLASLT_REDUCTION_SCHEME_INPLACE;
+        const int zero = 0;
+        const auto set = [&](cublasLtMatmulAlgoConfigAttributes_t at, const int& value) {
+            return cublasLtMatmulAlgoConfigSetAttribute(&algo, at, &value, sizeof(value)) == CUBLAS_STATUS_SUCCESS;
+        };
+        if (!set(CUBLASLT_ALGO_CONFIG_TILE_ID, tile) ||
+            !set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, split) ||
+            !set(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, reduce) ||
+            !set(CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, zero) ||
+            !set(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, zero)) return;
+        cublasLtMatmulHeuristicResult_t result{};
+        if (cublasLtMatmulAlgoCheck(lt, op, a, b, c, c, &algo, &result) != CUBLAS_STATUS_SUCCESS ||
+            result.state != CUBLAS_STATUS_SUCCESS || result.workspaceSize > (1u << 20)) return;
+        scratch = result.workspaceSize;
+        valid = true;
+    }
+    ~GroupedDownPlan() {
+        if (a) cublasLtMatrixLayoutDestroy(a);
+        if (b) cublasLtMatrixLayoutDestroy(b);
+        if (c) cublasLtMatrixLayoutDestroy(c);
+        if (op) cublasLtMatmulDescDestroy(op);
+        if (lt) cublasLtDestroy(lt);
+    }
+    static GroupedDownPlan& current() {
+        static thread_local std::array<std::unique_ptr<GroupedDownPlan>,8> plans;
+        int d=-1; CUDA_CHECK(cudaGetDevice(&d));
+        if (d < 0 || d >= int(plans.size())) throw std::logic_error("Muse SM70 down device");
+        if (!plans[d]) plans[d]=std::make_unique<GroupedDownPlan>();
+        return *plans[d];
+    }
+    void run(const __half* weights, const __half* x, float* out, void* workspace,
+             cudaStream_t stream) const {
+        constexpr float one=1.0f, zero=0.0f;
+        if (cublasLtMatmul(lt,op,&one,weights,a,x,b,&zero,out,c,out,c,&algo,workspace,scratch,
+                          stream)!=CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("Muse grouped exact SM70 down GEMM failed");
+    }
+};
+thread_local bool group_probe_enabled=true;
+bool muse_try_group_down(const Tensor& input, const Weight& w, WorkspaceArena& workspace,
+                         const DestinationEpilogue& epilogue,cudaStream_t stream) {
+    const int tokens=input.ne[1];
+    if (!group_probe_enabled || w.n != 6656 || w.k != 12544 || tokens != 512 ||
+        slab_rows(w.n,w.k) != 1280 || current_device_compute_capability()!=70) return false;
+    if (input.dtype != DType::BF16 || input.data == nullptr || !input.is_contiguous() ||
+        input.ne[2] != 1 || input.ne[3] != 1) return false;
+    cudaStreamCaptureStatus capture= cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream,&capture));
+    if (capture!=cudaStreamCaptureStatusNone) return false;
+    auto& plan=GroupedDownPlan::current();
+    if(!plan.valid)return false;
+    constexpr int group=2560, slab=1280;
+    const auto quant_bytes=std::size_t(group)*w.k*sizeof(__half);
+    const auto out_bytes=std::size_t(group)*tokens*sizeof(float);
+    const auto activ_bytes=activation_bytes(w.k,tokens);
+    const auto available=workspace.capacity()-workspace.used();
+    if (available<activ_bytes+quant_bytes+out_bytes+plan.scratch+4*255)return false;
+    auto* x=static_cast<__half*>(workspace.alloc_bytes(activ_bytes).data);
+    auto* weights=static_cast<__half*>(workspace.alloc_bytes(quant_bytes).data);
+    auto* plane=static_cast<float*>(workspace.alloc_bytes(out_bytes).data);
+    auto* scratch=workspace.alloc_bytes(plan.scratch).data;
+    const auto* bf16=static_cast<const __nv_bfloat16*>(input.data);
+    convert_activation(bf16,w.k,tokens,x,stream);
+    const Saturation sat{bf16,beyond_columns(x,w.k,tokens),w.k};
+    static thread_local bool logged=false;
+    if(!logged) {
+        std::fprintf(stderr,"MUSE_GROUPED_DOWN_ENABLED rows=%d tokens=%d workspace_capacity=%zu available=%zu scratch=%zu\n",
+                     group,tokens,workspace.capacity(),available,plan.scratch);
+        logged=true;
+    }
+    constexpr int threads=256;
+    for(int row=0;row<w.n;){
+        const auto count=w.n-row>=group?group:std::min(slab,w.n-row);
+        const dim3 grid((w.k/8+threads-1)/threads,count);
+        muse_mlp_dequant_tiled<<<grid,threads,0,stream>>>(
+            static_cast<const std::uint8_t*>(w.qdata),static_cast<const std::uint8_t*>(w.scales),row,w.k,weights);
+        CUDA_CHECK(cudaGetLastError());
+        if(count==group)plan.run(weights,x,plane,scratch,stream);
+        else gemm(weights,count,w.k,x,tokens,plane,count,stream);
+        const dim3 eg((count+threads-1)/threads,tokens);
+        epilogue_kernel<DestinationEpilogue><<<eg,threads,0,stream>>>(plane,weights,sat,count,tokens,row,epilogue);
+        CUDA_CHECK(cudaGetLastError());
+        row+=count;
+    }
+    return true;
+}
+
 Nvfp4WeightGeometry check_geometry(const Weight& w) {
     if (w.output_rows != nullptr || w.n < kRows || w.k < kChunk) {
         throw std::invalid_argument("Muse tile A/B requires unmodified NVFP4 matrix views");
@@ -267,8 +382,9 @@ void repack(const Weight& w, const Nvfp4WeightGeometry& g, DeviceBuffer& scratch
 // Benchmark the actual rank-local matrices, with the same inputs/stream and exact FP32 results.
 // The integrity cases cover both decode paths, cuBLAS prefill, and BF16 values outside FP16.
 struct ProbeCase { int tokens; bool saturated; };
-constexpr std::array<ProbeCase, 6> kCases = {{
+constexpr std::array<ProbeCase, 13> kCases = {{
     {1, false}, {5, false}, {8, false}, {33, false}, {65, false}, {5, true},
+    {64, false}, {127, false}, {128, false}, {129, false}, {511, false}, {512, false}, {512, true},
 }};
 
 struct EventPair {
@@ -295,9 +411,9 @@ public:
     std::array<Ref, kCases.size()> baseline;
 
     Probe(const Weight& weight, cudaStream_t s)
-        : w(weight), stream(s), input(std::size_t(w.k) * 65 * sizeof(std::uint16_t)),
-          output(std::size_t(w.n) * 65 * sizeof(float)),
-          arena(std::max(workspace_bytes(w.n, w.k, 65), small_workspace_bytes(w.k, 65))) {}
+        : w(weight), stream(s), input(std::size_t(w.k) * 512 * sizeof(std::uint16_t)),
+          output(std::size_t(w.n) * 512 * sizeof(float)),
+          arena(std::max(workspace_bytes(w.n, w.k, 512), small_workspace_bytes(w.k, 65)) + (std::size_t{96} << 20)) {}
 
     Ref run(ProbeCase c, bool tiled,bool fast=false) {
         std::vector<std::uint16_t> host_x(std::size_t(w.k) * c.tokens);
@@ -323,11 +439,11 @@ public:
         };
         invoke(); // Warm first launch, also leaves the comparison result for non-timing cases.
         Ref r;
-        if (!c.saturated && c.tokens <= 8) {
-            for (int i = 0; i < 6; ++i) { invoke(); }
+        if (!c.saturated && (c.tokens <= 8 || c.tokens >= 128)) {
+            for (int i = 0; i < 3; ++i) { invoke(); }
             EventPair ev;
-            std::array<float, 9> samples{};
-            constexpr int loops = 8;
+            std::array<float, 5> samples{};
+            const int loops = c.tokens <= 8 ? 8 : 3;
             for (auto& us : samples) {
                 CUDA_CHECK(cudaEventRecord(ev.a, stream));
                 for (int i = 0; i < loops; ++i) { invoke(); }
@@ -389,6 +505,7 @@ static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, flo
     epilogue.count = 1;
     epilogue.factor = row_factor(w);
     if (takes(input.ne[1])) {
+        if (muse_try_group_down(input,w,workspace,epilogue,stream)) return;
         const auto x = prepare(input, w.n, workspace, stream);
         const auto dequantize = [&](int row, int count, __half* dst) {
             constexpr int block = 256;
@@ -609,7 +726,9 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
             p.reference();
             repack(w, check_geometry(w), scratch, stream);
             p.compare(rank,i==0?"gate_up":"down",true);
+            group_probe_enabled=false;
             p.reference(true);
+            group_probe_enabled=true;
             p.compare(rank,i==0?"gate_up":"down",true,"MUSE_FAST_PROBE");
         } else {
             repack(w, check_geometry(w), scratch, stream);

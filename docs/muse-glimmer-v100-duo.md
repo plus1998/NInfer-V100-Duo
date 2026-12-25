@@ -114,6 +114,14 @@ quantization are changed. Other profiles retain their existing supported
 routes, and optional head sharding is skipped when staging headroom is
 insufficient.
 
+For the 512-token target down projection with 12,544 input features and
+6,656 output features, cuBLASLt 12.9.2 can group two complete 1,280-row FP16
+weight slabs while keeping the existing four-way K partition and FP32
+accumulation. The remaining rows keep their original cuBLAS products. This
+uses the available fixed workspace, without allocating more resident GPU
+memory. Other widths, geometries, library versions, captured graphs and
+insufficient workspace retain the standard projection.
+
 Reproduce the documented synthetic decode and fixed uncached context
 benchmarks through an idle loopback instance, at the power limit explicitly
 chosen for the comparison:
@@ -160,7 +168,7 @@ script doesn't start, stop or reconfigure any process.
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode A \
       --server-log muse-tile-a.log --output muse-tile-a.json
 
-    # B: repack, with 24 fail-closed tests of real SM70 projection outputs at startup.
+    # B: repack, with 52 fail-closed tests of real SM70 projection outputs at startup.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=1 NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE=1 \
       tools/v100/ninfer-v100-duo.sh \
       model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \
