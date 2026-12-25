@@ -39,21 +39,40 @@ inputs and settings, so this is not a head-to-head test.
 
 ### Muse Glimmer 1.5 30B NVFP4
 
+Two Tesla V100-SXM2 16 GB cards at **300 W power limit each**, SM70 / CUDA 12.9.86,
+Uncensored NVFP4 v4, K8V4, 3:5 tensor split, 512-token prefill chunks, host
+embeddings, one request, DFlash2 K4 and CUDA graphs. Vision was loaded;
+all benchmark inputs below were text.
+
+**Controlled chat decode (256 output tokens per request)**
+
+| Workload | Input tokens | Avg. first token | Avg. decode | Best measured request |
+|---|---:|---:|---:|---:|
+| Code generation | 1,115 | 0.765 s | **142.4 tok/s** | **150.3 tok/s** |
+| Analysis / inventory checklist | 4,846 | 3.073 s | 128.3 tok/s | 132.0 tok/s |
+
+**132.65 tok/s aggregate** across eight requests (three distinct prompts
+and one exact repeat of each workload). The average/peak columns use the three
+distinct prompts per workload, with 0–160 shared-prefix cached tokens; the
+aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83.17%).
+
+**Fixed uncached context benchmark (257 output tokens per request)**
+
 | Input tokens | First token | Prefill | Decode | Total request |
 |---:|---:|---:|---:|---:|
-| 2,048 | 1.259 s | 1,691.5 tok/s | 54.4 tok/s | 5.917 s |
-| 16,384 | 9.966 s | 1,654.4 tok/s | 51.3 tok/s | 14.914 s |
-| 30,000 | 18.950 s | 1,589.3 tok/s | 52.9 tok/s | 23.742 s |
+| 2,048 | 1.253 s | 1,681.5 tok/s | 75.6 tok/s | 4.607 s |
+| 16,384 | 10.003 s | 1,646.0 tok/s | 70.7 tok/s | 13.590 s |
+| 30,000 | 19.034 s | 1,581.4 tok/s | 71.2 tok/s | 22.593 s |
 
-**1,048,576 tokens is the configured limit for input plus output.** The
-longest input in this benchmark was **30,000 tokens**.
+**1,048,576 tokens is the configured input-plus-output limit.** The longest
+input measured here was **30,000 tokens**, not a fully occupied 1M window.
+The fixed-context rows average three, three and two measured runs, respectively,
+with zero cached input; measured peak GPU memory was **15,083 / 13,921 MiB**.
 
-Uncensored NVFP4 v4, CUDA 12.9.86, K8V4, 3:5 split and DFlash2 with four draft
-tokens. These are loopback API results with no cached input and 257 output
-tokens per run. The first two rows average three runs after a warmup; the last
-averages two runs. Vision was loaded, but all inputs were text. Peak GPU memory
-was **15,083 / 13,193 MiB** (GPU 0 / 1).
-[Raw results](eval/results/muse-k8v4-1m/serving-3to5-readme.json) · [Startup command](#start-muse)
+[Chat decode raw results](eval/results/muse-k8v4-1m/decode-300w.json) ·
+[Fixed-context raw results](eval/results/muse-k8v4-1m/serving-300w.json) ·
+[Numerical and token verification](eval/results/muse-k8v4-1m/decode-verification-300w.json) ·
+[Reproduce](docs/muse-glimmer-v100-duo.md#sm70-nvfp4-execution) · [Startup command](#start-muse)
 
 <a name="nvfp4-performance"></a>
 

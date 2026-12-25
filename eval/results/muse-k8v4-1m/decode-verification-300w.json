@@ -1,0 +1,176 @@
+{
+  "hardware": {
+    "gpu": "2 x Tesla V100-SXM2 16 GB",
+    "power_limit_w": [
+      300,
+      300
+    ],
+    "cuda": "12.9.86",
+    "sm": 70
+  },
+  "source": {
+    "commit": "6406f701f27b995af33fe0c64b67f62c23393db8",
+    "candidate_sha256": "a03ac013dd2ef2d69940189bf3f8d9a9a75237bd9960a5afdbc8ae01ba26070b"
+  },
+  "comparison": {
+    "parity": true,
+    "paired_requests": 8,
+    "means": {
+      "code": {
+        "baseline_tps": 120.36603600000001,
+        "candidate_tps": 142.38066933333334,
+        "gain_percent": 18.289738588162297,
+        "baseline_ms_round": 38.178708,
+        "candidate_ms_round": 32.27680633333333
+      },
+      "analysis": {
+        "baseline_tps": 108.715731,
+        "candidate_tps": 128.27825866666666,
+        "gain_percent": 17.994201470867765,
+        "baseline_ms_round": 38.831232,
+        "candidate_ms_round": 32.909959
+      }
+    },
+    "baseline_min_free": [
+      1069,
+      2229
+    ],
+    "candidate_min_free": [
+      1017,
+      2131
+    ],
+    "baseline_power": {
+      "power_limit_w": [
+        300,
+        300
+      ],
+      "peak_power_draw_w": [
+        251.95,
+        294.33
+      ],
+      "peak_temp_c": [
+        44,
+        46
+      ],
+      "mean_power_draw_all_samples_w": [
+        108.27019672131148,
+        118.35403278688524
+      ]
+    },
+    "candidate_power": {
+      "power_limit_w": [
+        300,
+        300
+      ],
+      "peak_power_draw_w": [
+        261.37,
+        301.24
+      ],
+      "peak_temp_c": [
+        57,
+        61
+      ],
+      "mean_power_draw_all_samples_w": [
+        166.66625668449197,
+        189.84367647058824
+      ]
+    },
+    "token_parity": {
+      "match": true,
+      "comparison": {
+        "usage_completion_tokens": true,
+        "count": true,
+        "token_sha256": true,
+        "text_sha256": true,
+        "drafted": true,
+        "accepted": true,
+        "rounds": true
+      },
+      "visible_count": 253,
+      "max_abs_logprob_delta": 0.0
+    }
+  },
+  "numerical_probes": [
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=1 saturated=0 a_us=275.712 b_us=202.752 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=5 saturated=0 a_us=269.824 b_us=137.216 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=8 saturated=0 a_us=268.800 b_us=140.280 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=19968 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=1 saturated=0 a_us=201.856 b_us=201.600 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=5 saturated=0 a_us=203.136 b_us=135.408 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=8 saturated=0 a_us=208.640 b_us=136.192 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=19968 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=1 saturated=0 a_us=314.752 b_us=213.496 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=5 saturated=0 a_us=317.952 b_us=134.648 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=8 saturated=0 a_us=314.112 b_us=152.704 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=19968 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=1 saturated=0 a_us=213.512 b_us=213.376 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=5 saturated=0 a_us=221.696 b_us=134.016 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=8 saturated=0 a_us=237.824 b_us=152.832 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=19968 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_DRAFT_PEER_PROBE rows=5 saturated=0 changed=0",
+    "MUSE_DRAFT_PEER_PROBE rows=5 saturated=1 changed=0",
+    "MUSE_DRAFT_PEER_BENCH rows=5 sequential_us=265.216 parallel_us=159.104 tiled=1",
+    "MUSE_HEAD_PROBE rows=1 saturated=0 changed=0 nonfinite=0",
+    "MUSE_HEAD_PROBE rows=5 saturated=0 changed=0 nonfinite=0",
+    "MUSE_HEAD_BENCH rows=5 full_us=2379.776 peer_us=1002.496 tiled=1",
+    "MUSE_HEAD_PROBE rows=8 saturated=0 changed=0 nonfinite=0",
+    "MUSE_HEAD_PROBE rows=5 saturated=1 changed=0 nonfinite=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=1 saturated=0 a_us=199.808 b_us=149.772 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=5 saturated=0 a_us=206.976 b_us=112.768 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=8 saturated=0 a_us=210.048 b_us=123.904 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=gate_up n=14848 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=1 saturated=0 a_us=150.144 b_us=149.748 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=5 saturated=0 a_us=153.344 b_us=112.512 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=8 saturated=0 a_us=162.560 b_us=123.776 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=gate_up n=14848 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=1 saturated=0 a_us=96.008 b_us=69.120 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=5 saturated=0 a_us=98.160 b_us=56.320 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=8 saturated=0 a_us=99.456 b_us=60.416 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=0 projection=down n=6656 k=7424 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=1 saturated=0 a_us=69.248 b_us=69.120 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=5 saturated=0 a_us=73.344 b_us=56.448 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=8 saturated=0 a_us=73.360 b_us=60.416 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=0 projection=down n=6656 k=7424 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=1 saturated=0 a_us=328.064 b_us=245.760 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=5 saturated=0 a_us=326.400 b_us=173.824 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=8 saturated=0 a_us=331.008 b_us=192.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=gate_up n=25088 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=1 saturated=0 a_us=245.504 b_us=245.364 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=5 saturated=0 a_us=249.728 b_us=174.080 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=8 saturated=0 a_us=258.176 b_us=192.512 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=gate_up n=25088 k=6656 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=1 saturated=0 a_us=199.040 b_us=139.508 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=5 saturated=0 a_us=203.008 b_us=95.232 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=8 saturated=0 a_us=203.904 b_us=106.240 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_TILE_PROBE rank=1 projection=down n=6656 k=12544 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=1 saturated=0 a_us=139.520 b_us=139.520 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=5 saturated=0 a_us=145.140 b_us=94.976 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=8 saturated=0 a_us=154.624 b_us=105.856 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=33 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=65 saturated=0 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0",
+    "MUSE_FAST_PROBE rank=1 projection=down n=6656 k=12544 m=5 saturated=1 a_us=0.000 b_us=0.000 changed=0 nonfinite=0 max_abs=0"
+  ],
+  "fixed_corpus_all_repeats_identical": true
+}
