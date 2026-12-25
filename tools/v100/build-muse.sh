@@ -8,7 +8,9 @@ repo=$(cd -- "$here/../.." && pwd)
 readonly release=2026-12-20.10
 readonly rev=9454cece13c9f01d855e9357646e0c903c5344a5
 readonly src_sha=787e88514be6277bc4bd704bd7a9236295a5d54a1eff684727ea63bf61252b76
-readonly work="$repo/build-v100-duo/muse-glimmer-sm70"
+# An explicitly selected existing generated build cache may be reused from
+# a clean checkout; the source patches and native WebUI still come from this repo.
+readonly work=$(realpath -m -- "${NINFER_MUSE_BUILD_WORK:-$repo/build-v100-duo/muse-glimmer-sm70}")
 readonly archive="$work/ninfer-all-$rev.tar.gz"
 readonly source="$work/ninfer-all-$rev"
 readonly build="$work/build-sm70"
@@ -16,6 +18,7 @@ readonly prefix="$work/build-host-tooling/prefix/usr"
 readonly patch_file="$here/muse-glimmer-ninfer-all.patch"
 readonly tile_patch="$here/muse-sm70-mlp-tile.patch"
 readonly tile_default_patch="$here/muse-sm70-mlp-default.patch"
+readonly parallel_patch="$here/muse-sm70-parallel-decode.patch"
 readonly nvcc="${NINFER_MUSE_NVCC:-/usr/local/cuda-12.9/bin/nvcc}"
 
 die() { printf 'build-muse: %s\n' "$*" >&2; exit 1; }
@@ -61,13 +64,18 @@ apply_profile_patch() {
         die "the SM70 Duo profile patch does not match pinned source: $input"
     fi
 }
-apply_profile_patch "$patch_file"
-# The original tile patch is immutable so existing v1 build trees can be
-# upgraded in place. After the supplemental patch, test that last state first.
-if ! patch --batch --forward --reverse --fuzz=0 --dry-run --strip=1 \
-    --directory "$source" --input "$tile_default_patch" >/dev/null; then
-    apply_profile_patch "$tile_patch"
-    apply_profile_patch "$tile_default_patch"
+# The final supplemental patch supersedes some hunks of earlier patches.
+# When rebuilding a final-state source, don't ask the older reverse checks
+# to match contexts which the final patch intentionally changed.
+if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
+    --directory "$source" --input "$parallel_patch" >/dev/null; then
+    apply_profile_patch "$patch_file"
+    if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
+        --directory "$source" --input "$tile_default_patch" >/dev/null; then
+        apply_profile_patch "$tile_patch"
+        apply_profile_patch "$tile_default_patch"
+    fi
+    apply_profile_patch "$parallel_patch"
 fi
 # Install standalone source modules into the pinned backend only. Preserve file
 # times on rebuilds that do not change these objects.
@@ -89,7 +97,7 @@ export NINFER_VERSION="$release" NINFER_BUILD_ID="${rev:0:12}"
 cmake --build "$build" --target ninfer-serve --parallel "$jobs"
 # Stage the embedded UI and relink only the HTTP, assets and host telemetry units.
 # Never replace the deployed executable until the candidate build and identity checks pass.
-python3 -B "$here/webui/native/build_incremental.py" "$repo" "$work/webui-native"
+python3 -B "$here/webui/native/build_incremental.py" "$repo" "$work/webui-native" "$build"
 backend="$work/webui-native/ninfer-serve-muse-webui"
 info=$("$backend" --version)
 [[ "$info" == *"+duo-muse"* && "$info" == *", 70)"* ]] || die "unexpected backend identity: $info"

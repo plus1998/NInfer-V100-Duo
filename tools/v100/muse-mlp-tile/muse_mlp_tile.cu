@@ -20,9 +20,12 @@
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::ops::detail::sm70 {
+static void project_muse_mlp_tile_impl(const Tensor& input,const Weight& w,float* out,
+    __nv_bfloat16* bf16,WorkspaceArena& workspace,cudaStream_t stream,bool fast);
 namespace {
 
 using namespace muse_layout;
@@ -71,6 +74,136 @@ __launch_bounds__(Warps * 32) __global__ void muse_mlp_tiled_projection_kernel(
             const int c = i % (8 * Tiles);
             if (row0 + r < rows && c < cols) { epilogue(row0 + r, col0 + c, shared.partial[0][r][c]); }
         }
+    }
+}
+
+// Keep SM70's exact 32-row tile, P8 activation, K stripe assignment and FP32
+// summation. Specialization only removes runtime matrix geometry from the hot
+// load path: this CTA already owns a full tile, and each warp lane has one row.
+template <int K>
+struct MuseFixedTileNvfp4Decoder : Nvfp4Decoder {
+    __device__ __forceinline__ Raw load(int, int chunk) const {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int row = 8 * ((lane >> 2) & 3) + (lane & 3) + 4 * (lane >> 4);
+        const auto* cp = reinterpret_cast<const uint4*>(codes) + chunk * (2 * kRows) + row;
+        const auto* sp = reinterpret_cast<const unsigned*>(scales) + chunk * kRows + row;
+        return Raw{{__ldg(cp), __ldg(cp + kRows)}, __ldg(sp)};
+    }
+};
+
+// With a narrow verification batch, materialize the common activation once
+// across all output CTAs, retaining original BF16 values and chunk flags so
+// small_tile's exact overflow correction is unchanged. Same P8 format as the
+// production wide activation converter (sm70_small.cu).
+__global__ void muse_pack_narrow_p8(const uint4* __restrict__ x, uint4* __restrict__ out,
+                                    std::uint8_t* __restrict__ beyond, int groups,
+                                    unsigned* __restrict__ any_saturated) {
+    int i=static_cast<int>(blockIdx.x)*blockDim.x+threadIdx.x;
+    bool saturated=false;
+    if(i<groups) {
+        const uint4 v=x[i];
+        const unsigned f01=bf16x2_to_f16x2(v.x), f23=bf16x2_to_f16x2(v.y);
+        const unsigned f45=bf16x2_to_f16x2(v.z), f67=bf16x2_to_f16x2(v.w);
+        out[i]=make_uint4(__byte_perm(f01,f45,0x5410u),__byte_perm(f01,f45,0x7632u),
+                          __byte_perm(f23,f67,0x5410u),__byte_perm(f23,f67,0x7632u));
+        saturated=bf16x2_beyond_f16(v.x)||bf16x2_beyond_f16(v.y)||
+                  bf16x2_beyond_f16(v.z)||bf16x2_beyond_f16(v.w);
+    }
+    const unsigned ballot=__ballot_sync(0xffffffffu,saturated);
+    const int lane=threadIdx.x&31;
+    if(i<groups&&(lane&7)==0) beyond[i/8]=((ballot>>lane)&0xffu)!=0u;
+    if(any_saturated&&lane==0&&ballot)atomicOr(any_saturated,1u);
+}
+
+template <int K,int Warps,bool Direct>
+__launch_bounds__(Warps*32) __global__ void muse_mlp_opt_kernel(
+    const std::uint8_t* __restrict__ codes,const std::uint8_t* __restrict__ scales,
+    const std::uint16_t* __restrict__ x,const std::uint16_t* __restrict__ xb,
+    const std::uint8_t* __restrict__ beyond,int cols,DestinationEpilogue epilogue) {
+    constexpr int chunks=K/kChunk;
+    const auto block=static_cast<std::size_t>(blockIdx.x);
+    using Decoder=MuseFixedTileNvfp4Decoder<K>;
+    Decoder d{};
+    d.codes=codes+block*chunks*kRows*kCodeRow;
+    d.scales=scales+block*chunks*kRows*kScaleRow;d.k=K;
+    __shared__ SmallShared<1,kChunk,Warps> shared;
+    small_tile<Decoder,1,Direct,Warps>(d,d,0,0,kRows,kRows,kRows,x,xb,beyond,K,0,cols,shared);
+    if(threadIdx.x<32) {
+        const int row0=static_cast<int>(blockIdx.x)*kRows;
+        for(int i=static_cast<int>(threadIdx.x);i<kRows*8;i+=32) {
+            const int r=i/8,c=i%8;
+            if(c<cols) epilogue(row0+r,c,shared.partial[0][r][c]);
+        }
+    }
+}
+
+
+// Compact prepared path for exact target verification. One logical K-stripe
+// per warp, with the same two-chunk prefetch, HMMA and FP32 summation sequence
+// as small_tile; use the whole CTA for the destination reduction and store.
+template <int K, int Warps,bool Fast>
+__launch_bounds__(Warps*32) __global__ void muse_mlp_compact_kernel(
+    const std::uint8_t* __restrict__ codes,const std::uint8_t* __restrict__ scales,
+    const std::uint16_t* __restrict__ x,const std::uint16_t* __restrict__ xb,
+    const std::uint8_t* __restrict__ beyond,int cols,int n,float* __restrict__ out,RowFactor factor,
+    const unsigned* __restrict__ any_saturated) {
+    // The spare kernel returns before touching outputs. Saturated inputs
+    // recompute the complete original path, preserving correction order.
+    if constexpr(Fast) {if(!any_saturated||*any_saturated)return;}
+    else if(any_saturated&&!*any_saturated)return;
+    constexpr int chunks=K/kChunk;
+    constexpr int U=Nvfp4Decoder::kUnroll;
+    const auto block=static_cast<std::size_t>(blockIdx.x);
+    MuseFixedTileNvfp4Decoder<K> dec{};
+    dec.codes=codes+block*chunks*kRows*kCodeRow;
+    dec.scales=scales+block*chunks*kRows*kScaleRow;dec.k=K;
+    __shared__ float partial[Warps][kRows][8];
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    const int q=(lane>>2)&3,h=lane>>4;
+    const int column=(lane&3)+4*h;
+    const bool live=column<cols;
+    const auto* xcol=x+(live?column:0)*K;
+    float acc[1][8]{};
+    for(int first=warp*U;first<chunks;first+=U*Warps) {
+        Nvfp4Decoder::Raw raw[U];
+#pragma unroll
+        for(int u=0;u<U;++u) {
+            if(first+u<chunks)raw[u]=dec.load(0,first+u);
+        }
+#pragma unroll
+        for(int u=0;u<U;++u) {
+            const int chunk=first+u;
+            if(chunk>=chunks)break;
+            bool sat=false;
+            if constexpr(!Fast)sat=__any_sync(0xffffffffu,live&&__ldg(beyond+column*chunks+chunk)!=0);
+#pragma unroll
+            for(int g=0;g<kChunk/8;++g) {
+                const uint4 b=live?__ldg(reinterpret_cast<const uint4*>(xcol+chunk*kChunk)+g):
+                    make_uint4(0,0,0,0);
+                Fragments a;
+                dec.decode(raw[u],g,a);
+                hmma884(acc[0],a[0],a[1],b.x,b.y);
+                hmma884(acc[0],a[2],a[3],b.z,b.w);
+            }
+            if constexpr(!Fast)if(sat) add_saturated(dec,raw[u],xb,K,0,cols,chunk,acc);
+        }
+    }
+#pragma unroll
+    for(int i=0;i<8;++i) {
+        const int r=8*q+(lane&1)+(i&2)+4*h;
+        const int c=(i&4)+(lane&2)+(i&1);
+        partial[warp][r][c]=acc[0][i];
+    }
+    __syncthreads();
+    for(int e=threadIdx.x;e<kRows*8;e+=Warps*32) {
+        const int r=e/8,c=e%8;
+        if(c>=cols)continue;
+        float sum=0.0f;
+#pragma unroll
+        for(int w=1;w<Warps;++w)sum+=partial[w][r][c];
+        const int row=static_cast<int>(block)*kRows+r;
+        const float value=(partial[0][r][c]+sum)*factor(row);
+        out[static_cast<std::size_t>(c)*n+row]=value;
     }
 }
 #endif
@@ -166,7 +299,7 @@ public:
           output(std::size_t(w.n) * 65 * sizeof(float)),
           arena(std::max(workspace_bytes(w.n, w.k, 65), small_workspace_bytes(w.k, 65))) {}
 
-    Ref run(ProbeCase c, bool tiled) {
+    Ref run(ProbeCase c, bool tiled,bool fast=false) {
         std::vector<std::uint16_t> host_x(std::size_t(w.k) * c.tokens);
         std::uint32_t rnd = 42;
         for (auto& h : host_x) {
@@ -183,7 +316,9 @@ public:
         const Tensor x(input.p, DType::BF16, {w.k, c.tokens});
         Tensor y(output.p, DType::FP32, {w.n, c.tokens});
         const auto invoke = [&] {
-            if (tiled) { project_muse_mlp_tile(x, w, static_cast<float*>(output.p), arena, stream); }
+            if (tiled) {
+                project_muse_mlp_tile_impl(x,w,static_cast<float*>(output.p),nullptr,arena,stream,fast);
+            }
             else { ops::linear(x, w, y, ops::LinearPolicy::A16Only, arena, stream); }
         };
         invoke(); // Warm first launch, also leaves the comparison result for non-timing cases.
@@ -211,14 +346,14 @@ public:
         return r;
     }
 
-    void reference() {
-        for (std::size_t i = 0; i < kCases.size(); ++i) { baseline[i] = run(kCases[i], false); }
+    void reference(bool tiled = false) {
+        for (std::size_t i = 0; i < kCases.size(); ++i) { baseline[i] = run(kCases[i], tiled,false); }
     }
 
-    void compare(std::size_t rank, const char* projection) {
+    void compare(std::size_t rank, const char* projection,bool fast=false,const char* label="MUSE_TILE_PROBE") {
         for (std::size_t i = 0; i < kCases.size(); ++i) {
             const auto c = kCases[i];
-            const auto test = run(c, true);
+            const auto test = run(c, true,fast);
             const auto& ref = baseline[i];
             double maximum = 0.0;
             std::size_t changed = 0, nonfinite = 0;
@@ -230,9 +365,9 @@ public:
                 maximum = std::max(maximum, std::abs(static_cast<double>(a) - b));
             }
             std::fprintf(stderr,
-                "MUSE_TILE_PROBE rank=%zu projection=%s n=%d k=%d m=%d saturated=%d "
-                "a_us=%.3f b_us=%.3f changed=%zu nonfinite=%zu max_abs=%.9g\n",
-                rank, projection, w.n, w.k, c.tokens, int(c.saturated), ref.median_us,
+                "%s rank=%zu projection=%s n=%d k=%d m=%d saturated=%d "
+                                "a_us=%.3f b_us=%.3f changed=%zu nonfinite=%zu max_abs=%.9g\n",
+                label,rank, projection, w.n, w.k, c.tokens, int(c.saturated), ref.median_us,
                 test.median_us, changed, nonfinite, maximum);
             if (changed || nonfinite) {
                 throw std::runtime_error("Muse tile A/B: numerical parity failed; refusing candidate");
@@ -243,14 +378,14 @@ public:
 
 } // namespace
 
-void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, WorkspaceArena& workspace,
-                           cudaStream_t stream) {
-    if (input.ne[0] != w.k || input.ne[1] <= 0 || input.ne[1] > kWideColumns || out == nullptr) {
+static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, float* out, __nv_bfloat16* bf16, WorkspaceArena& workspace,
+                           cudaStream_t stream,bool fast) {
+    if (input.ne[0] != w.k || input.ne[1] <= 0 || input.ne[1] > kWideColumns || (out == nullptr && bf16 == nullptr)) {
         throw std::invalid_argument("Muse tile A/B: unsupported projection shape");
     }
     auto scope = workspace.scope();
     DestinationEpilogue epilogue;
-    epilogue.set[0] = Destination{nullptr, w.n, 0, 0, w.n, false, out};
+    epilogue.set[0] = Destination{bf16, w.n, 0, 0, w.n, false, out};
     epilogue.count = 1;
     epilogue.factor = row_factor(w);
     if (takes(input.ne[1])) {
@@ -293,6 +428,57 @@ void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, Wor
         issue.template operator()<8>();
     };
     if (x.data == nullptr) {
+        // On the measured Muse geometry use exact fixed-shape K stripes and
+        // a single prepared narrow P8 activation. Unsupported shapes retain
+        // the original tiled reader, and wide prefill is unchanged.
+        const bool supported = (w.k == 6656 && w.n % 32 == 0) ||
+            (w.n == 6656 && (w.k == 5888 || w.k == 7424 || w.k == 12544 ||
+                             w.k == 14080 || w.k == 19968));
+        if (supported) {
+            const bool use_pack = x.tokens > 1;
+            const std::uint16_t* plane=xb;
+            const std::uint8_t* flags=nullptr;
+            unsigned* any=nullptr;
+            if(use_pack) {
+                const auto groups=w.k*x.tokens/8;
+                auto* data=static_cast<std::uint16_t*>(workspace.alloc_bytes(static_cast<std::size_t>(w.k)*x.tokens*2).data);
+                auto* beyond=static_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(w.k/64)*x.tokens).data);
+                const bool measured_fast_shape=(w.k==6656&&(w.n==14848||w.n==25088||w.n==19968))||
+                    (w.n==6656&&(w.k==7424||w.k==12544||w.k==19968));
+                if(fast&&out&&measured_fast_shape) {
+                    any=static_cast<unsigned*>(workspace.alloc_bytes(sizeof(unsigned)).data);
+                    CUDA_CHECK(cudaMemsetAsync(any,0,sizeof(unsigned),stream));
+                }
+                muse_pack_narrow_p8<<<(groups+255)/256,256,0,stream>>>(
+                    reinterpret_cast<const uint4*>(xb),reinterpret_cast<uint4*>(data),beyond,groups,any);
+                CUDA_CHECK(cudaGetLastError());plane=data;flags=beyond;
+            }
+            const auto opt = [&]<int K,int Warps>() {
+                if(use_pack) {
+                    if(out != nullptr) {
+                        if(any) {
+                            muse_mlp_compact_kernel<K,Warps,true><<<tiles,Warps*32,0,stream>>>(
+                                decoder.codes,decoder.scales,plane,xb,flags,x.tokens,w.n,out,epilogue.factor,any);
+                        }
+                        muse_mlp_compact_kernel<K,Warps,false><<<tiles,Warps*32,0,stream>>>(
+                            decoder.codes,decoder.scales,plane,xb,flags,x.tokens,w.n,out,epilogue.factor,any);
+                    } else {
+                        muse_mlp_opt_kernel<K,Warps,false><<<tiles,Warps*32,0,stream>>>(
+                            decoder.codes,decoder.scales,plane,xb,flags,x.tokens,epilogue);
+                    }
+                } else {
+                    muse_mlp_opt_kernel<K,Warps,true><<<tiles,Warps*32,0,stream>>>(
+                        decoder.codes,decoder.scales,xb,xb,nullptr,x.tokens,epilogue);
+                }
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if(w.k==6656) return opt.template operator()<6656,8>();
+            if(w.k==5888) return opt.template operator()<5888,8>();
+            if(w.k==7424) return opt.template operator()<7424,8>();
+            if(w.k==12544) return opt.template operator()<12544,16>();
+            if(w.k==14080) return opt.template operator()<14080,16>();
+            if(w.k==19968) return opt.template operator()<19968,16>();
+        }
         launch.template operator()<1, true>(0, x.tokens);
         return;
     }
@@ -307,14 +493,62 @@ void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, Wor
 #endif
 }
 
+void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, WorkspaceArena& workspace,
+                           cudaStream_t stream) {
+    project_muse_mlp_tile_impl(input,w,out,nullptr,workspace,stream,true);
+}
+
+void project_muse_mlp_tile_bf16(const Tensor& input,const Weight& w,void* out,WorkspaceArena& work,
+                              cudaStream_t stream) {
+    project_muse_mlp_tile_impl(input,w,nullptr,static_cast<__nv_bfloat16*>(out),work,stream,false);
+}
+
+// CUDA's peer memcpy API cannot join the multi-device stream capture on the
+// pinned CUDA 12.9 runtime. Peer UVA is already verified by DeviceContext.
+// A vectorized device copy runs in exactly the same peer stream, with the
+// same fork/join events; no host roundtrip or graph disable is necessary.
+__global__ void muse_draft_peer_copy_kernel(uint4* __restrict__ dst,
+                                            const uint4* __restrict__ src,std::size_t n) {
+    const std::size_t i=static_cast<std::size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<n)dst[i]=src[i];
+}
+
+void muse_draft_peer_copy(void* dst,const void* src,std::size_t bytes,cudaStream_t stream) {
+    if(!bytes||bytes%sizeof(uint4)||reinterpret_cast<std::uintptr_t>(dst)%alignof(uint4)||
+       reinterpret_cast<std::uintptr_t>(src)%alignof(uint4)) {
+        throw std::invalid_argument("Muse draft peer copy requires aligned nonempty vectors");
+    }
+    const auto count=bytes/sizeof(uint4);
+    muse_draft_peer_copy_kernel<<<static_cast<unsigned>((count+255)/256),256,0,stream>>>(
+        static_cast<uint4*>(dst),static_cast<const uint4*>(src),count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Copy one contiguous vocabulary shard into the original [tokens][vocab]
+// FP32 plane. Each vector owns four adjacent logits; no arithmetic or reduction.
+__global__ void muse_head_merge_kernel(uint4* __restrict__ dst,const uint4* __restrict__ src,
+                                      int rows4,int full4,int first4,int cols) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<rows4*cols)dst[(i/rows4)*full4+first4+i%rows4]=src[i];
+}
+void muse_head_merge(void* dst,const void* src,int rows,int full,int first,int cols,cudaStream_t stream) {
+    if(rows<=0||full<=0||first<0||first+rows>full||cols<=0||rows%4||full%4||first%4||
+       reinterpret_cast<std::uintptr_t>(dst)%alignof(uint4)||reinterpret_cast<std::uintptr_t>(src)%alignof(uint4))
+        throw std::invalid_argument("Muse head shard copy geometry");
+    const int vectors=rows/4*cols;
+    muse_head_merge_kernel<<<(vectors+255)/256,256,0,stream>>>(
+        static_cast<uint4*>(dst),static_cast<const uint4*>(src),rows/4,full/4,first/4,cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 namespace {
 
-std::size_t validate_tile_set(std::span<const Weight> weights) {
+std::size_t validate_tile_set(std::span<const Weight> weights, bool independent = false) {
 #if !defined(NINFER_TIER_VOLTA)
     throw std::invalid_argument("Muse MLP tiling was not built for Volta");
 #endif
     if (current_device_compute_capability() != 70 || !current_device_volta() ||
-        weights.empty() || weights.size() % 2 != 0) {
+        weights.empty() || (!independent && weights.size() % 2 != 0)) {
         throw std::invalid_argument("Muse MLP tiling requires actual SM70 with matching MLP matrices");
     }
     int current = -1;
@@ -351,10 +585,10 @@ std::size_t validate_tile_set(std::span<const Weight> weights) {
 
 } // namespace
 
-bool supports_muse_mlp_tiles(std::span<const Weight> weights, bool check_headroom) {
+bool supports_muse_mlp_tiles(std::span<const Weight> weights, bool check_headroom, bool independent) {
     std::size_t scratch = 0;
     try {
-        scratch = validate_tile_set(weights);
+        scratch = validate_tile_set(weights, independent);
     } catch (const std::invalid_argument&) {
         return false;
     }
@@ -365,8 +599,8 @@ bool supports_muse_mlp_tiles(std::span<const Weight> weights, bool check_headroo
 }
 
 void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, bool probe,
-                            cudaStream_t stream) {
-    const auto max_scratch = validate_tile_set(weights);
+                            cudaStream_t stream, bool independent) {
+    const auto max_scratch = validate_tile_set(weights, independent);
     DeviceBuffer scratch(max_scratch);
     for (std::size_t i = 0; i < weights.size(); ++i) {
         const auto& w = weights[i];
@@ -374,7 +608,9 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
             Probe p(w, stream);
             p.reference();
             repack(w, check_geometry(w), scratch, stream);
-            p.compare(rank, i == 0 ? "gate_up" : "down");
+            p.compare(rank,i==0?"gate_up":"down",true);
+            p.reference(true);
+            p.compare(rank,i==0?"gate_up":"down",true,"MUSE_FAST_PROBE");
         } else {
             repack(w, check_geometry(w), scratch, stream);
         }

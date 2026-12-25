@@ -17,7 +17,7 @@ usage: ${BASH_SOURCE[0]} model=PATH [draft-tokens=N] [proposal-head=optimized|fu
 Muse Glimmer v4 uses the separate SM70 backend built by tools/v100/build-muse.sh.
 It defaults to TP2 with direct peer writes, 32768 tokens for FP16 KV, one request,
 and drafting off. With --kv-dtype k8v4, the default is 1048576 tokens (1M),
-512-token chunks, 3:7 MLP split and host embeddings; override --max-context
+512-token chunks, 3:7 MLP split (3:5 with DFlash2 K4) and host embeddings; override --max-context
 to use a smaller window. Use draft-tokens=N (1..15) to enable Muse DFlash2.
 The Qwen defaults below and --lm-head-draft do not apply to Muse.
 
@@ -127,7 +127,9 @@ if cmp -s -n 8 -- "${artifact}" <(printf 'NINFER\0\4'); then
         muse_context=1048576
         case "${requested_context,,}" in
             ""|1048576|1024k|1m)
-                muse_profile=(--prefill-chunk 512 --tensor-split 3,7 --embedding-residency host) ;;
+                muse_split=3,7
+                if "$draft_given" && [[ "$draft_tokens" == 4 ]]; then muse_split=3,5; fi
+                muse_profile=(--prefill-chunk 512 --tensor-split "$muse_split" --embedding-residency host) ;;
         esac
     fi
     exec "${muse_executable}" "${artifact}" \

@@ -1,0 +1,759 @@
+--- a/src/models/muse_glimmer/executor.cpp
++++ b/src/models/muse_glimmer/executor.cpp
+@@ -26,6 +26,8 @@
+ #include "ops/kv_cache/row128_rotate.h"
+ #include "ops/linear/gguf/ggml_fattn.h"
+ #include "ops/linear/sm70/muse_mlp_tile.h"
++#include "ops/linear/nvfp4/nvfp4_format.h"
++#include "ops/common/device_tier.h"
+ #include "ops/linear/sm70/muse_tile_layout.h"
+ #include "ops/linear/sm70/sm70_project.h"
+ 
+@@ -35,6 +37,9 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <bit>
+ #include <map>
+ #include <numeric>
+ #include <optional>
+@@ -150,6 +155,216 @@
+ // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
+ // the window (rewind_slack()).
+ constexpr std::uint32_t kRewindSlack = 64;
++
++// Independent vocabulary-row parallelism. Keep the original full head for
++// unsupported shapes and wide calls; each shard holds verbatim code and
++// E4M3 scale bytes and the original FP32 divisor. K, warp stripe and
++// accumulation order of every logit remain identical.
++class HeadPeer {
++    struct Shard {
++        DeviceBuffer backing, output;
++        std::unique_ptr<WorkspaceArena> work;
++        ops::SingleProjectionWeight projection;
++        int first=0,rows=0;
++        void clear() { work.reset();output=DeviceBuffer{};backing=DeviceBuffer{}; }
++    };
++    Shard shards_[2];
++    DeviceBuffer peer_x_;
++    cudaStream_t peer_stream_=nullptr;
++    cudaEvent_t ready_=nullptr,done_=nullptr;
++    int root_=-1,peer_=-1,n_=0,k_=0;
++    bool tiled_=false;
++    static constexpr int max_cols_=8;
++    static void require(bool v,const char* msg) {
++        if(!v)throw std::invalid_argument(std::string("Muse head peer: ")+msg);
++    }
++    static std::size_t linear_bytes(const ops::SingleProjectionWeight& w,int cols) {
++        return ops::linear_workspace_capacity_bytes(w.weight.qtype,w.weight.n,w.weight.k,w.policy,1,cols);
++    }
++    void copy_init(void* dst,const void* src,std::size_t bytes,int device,cudaStream_t stream) {
++        if(device==root_)CUDA_CHECK(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,stream));
++        else CUDA_CHECK(cudaMemcpyPeerAsync(dst,device,src,root_,bytes,stream));
++    }
++    void init_shard(Shard& s,const ops::SingleProjectionWeight& original,int first,int rows,
++                    int device,cudaStream_t stream) {
++        DeviceBinding bind(device);
++        const auto& source=original.weight;
++        const auto geom=ops::detail::validate_nvfp4_weight(source,"Muse head source");
++        require(first%128==0&&rows%128==0&&first+rows<=source.n,"row boundaries");
++        const std::size_t code=std::size_t(rows)*source.k/2;
++        const std::size_t scale=std::size_t(rows)*source.k/16;
++        const std::size_t scale_at=round_up(code,256);
++        const std::size_t bytes=scale_at+scale+sizeof(float);
++        const std::size_t output=std::size_t(rows)*max_cols_*4;
++        auto w=original;
++        w.weight.n=w.weight.shape[0]=w.weight.padded_shape[0]=rows;
++        w.weight.weight_divisor_rows=rows;
++        w.weight.payload_bytes=bytes;
++        const std::size_t scratch=std::max<std::size_t>(1<<20,linear_bytes(w,max_cols_)+std::size_t(k_)*max_cols_*3+1024);
++        std::size_t free=0,total=0;
++        CUDA_CHECK(cudaMemGetInfo(&free,&total));
++        // A tiled load temporarily needs another full code+scale plane. Keep
++        // the existing hard safety margin even while copying/repacking.
++        const auto staging=tiled_?scale_at+scale:0;
++        require(free>=bytes+output+scratch+staging+(512ull<<20),"insufficient free memory for shard and staging");
++        s.backing=DeviceBuffer(bytes);
++        auto* dst=static_cast<std::byte*>(s.backing.p);
++        const auto* codes=static_cast<const std::byte*>(source.qdata);
++        const auto* scales=static_cast<const std::byte*>(source.scales);
++        require(std::size_t(first)*source.k/2+code<=geom.code_plane_bytes&&
++                std::size_t(first)*source.k/16+scale<=geom.scale_plane_bytes,"source plane range");
++        copy_init(dst,codes+std::size_t(first)*source.k/2,code,device,stream);
++        // BlockScaleK16M128x4 stores full groups of 128 output rows consecutively.
++        copy_init(dst+scale_at,scales+std::size_t(first)*source.k/16,scale,device,stream);
++        copy_init(dst+scale_at+scale,source.weight_divisors,sizeof(float),device,stream);
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        w.weight.payload=dst;w.weight.qdata=dst;w.weight.scales=dst+scale_at;
++        w.weight.weight_divisors=dst+scale_at+scale;
++        (void)ops::detail::validate_nvfp4_weight(w.weight,"Muse head shard");
++        if(tiled_) {
++            const std::array<Weight,1> one{w.weight};
++            ops::detail::sm70::prepare_muse_mlp_tiles(one,device==root_?0:1,false,stream,true);
++        }
++        s.projection=w;s.first=first;s.rows=rows;
++        s.output=DeviceBuffer(output);s.work=std::make_unique<WorkspaceArena>(scratch);
++        std::fprintf(stderr,"MUSE_HEAD_SHARD device=%d first=%d rows=%d bytes=%zu tiled=%d\n",
++                     device,first,rows,bytes,int(tiled_));
++    }
++    void compute(Shard& s,const Tensor& x,cudaStream_t on) {
++        Tensor out(s.output.p,DType::FP32,{s.rows,x.ne[1]});
++        if(tiled_)ops::detail::sm70::project_muse_mlp_tile(x,s.projection.weight,static_cast<float*>(out.data),*s.work,on);
++        else ops::linear(x,s.projection.weight,out,s.projection.policy,*s.work,on);
++    }
++public:
++    HeadPeer()=default;
++    ~HeadPeer() {
++        if(peer_>=0) {
++            DeviceBinding bind(peer_);
++            if(peer_stream_)(void)cudaStreamSynchronize(peer_stream_);
++            if(done_)(void)cudaEventDestroy(done_);
++            if(peer_stream_)(void)cudaStreamDestroy(peer_stream_);
++            shards_[1].clear();peer_x_=DeviceBuffer{};
++        }
++        if(root_>=0) {
++            DeviceBinding bind(root_);
++            if(ready_)(void)cudaEventDestroy(ready_);
++            shards_[0].clear();
++        }
++    }
++    bool takes(int cols)const{return cols>=1&&cols<=max_cols_;}
++    std::size_t resident_bytes(std::size_t rank)const {
++        const auto& s=shards_[rank];
++        return s.backing.bytes+s.output.bytes+(s.work?s.work->capacity():0)+(rank==1?peer_x_.bytes:0);
++    }
++    static bool available(const ops::SingleProjectionWeight& full,const DeviceContext& device) {
++        const auto& w=full.weight;
++        if(device.size()!=2||w.n!=202112||w.k!=6656||w.qtype!=QType::NVFP4||
++           w.input_columns||w.output_rows||full.policy!=ops::LinearPolicy::A16Only)return false;
++        const int split=((w.n/128+1)/2)*128;
++        for(std::size_t rank=0;rank<2;++rank) {
++            const RankBinding bind(device,rank);
++            const int rows=rank==0?split:w.n-split;
++            const std::size_t planes=round_up(std::size_t(rows)*w.k/2,256)+std::size_t(rows)*w.k/16;
++            auto shard=full;shard.weight.n=shard.weight.shape[0]=shard.weight.padded_shape[0]=rows;
++            const auto scratch=std::max<std::size_t>(1<<20,linear_bytes(shard,max_cols_)+std::size_t(w.k)*max_cols_*3+1024);
++            const auto need=2*planes+sizeof(float)+std::size_t(rows)*max_cols_*4+scratch+
++                (rank==1?std::size_t(w.k)*max_cols_*2:0)+(512ull<<20);
++            std::size_t free=0,total=0;CUDA_CHECK(cudaMemGetInfo(&free,&total));
++            if(free<need)return false;
++        }
++        return true;
++    }
++    void init(const ops::SingleProjectionWeight& full,const DeviceContext& device,cudaStream_t on,bool tiled) {
++        require(device.size()==2,"requires two devices");
++        root_=device.rank(0).device;peer_=device.rank(1).device;
++        const auto& w=full.weight;
++        n_=w.n;k_=w.k;tiled_=tiled;
++        require(n_==202112&&k_==6656&&w.qtype==QType::NVFP4&&
++                !w.input_columns&&!w.output_rows&&full.policy==ops::LinearPolicy::A16Only,
++                "unsupported full head");
++        require(memory_device(w.payload)==root_,"original head must be root local");
++        int p01=0,p10=0;
++        CUDA_CHECK(cudaDeviceCanAccessPeer(&p01,root_,peer_));
++        CUDA_CHECK(cudaDeviceCanAccessPeer(&p10,peer_,root_));
++        require(p01&&p10&&ops::device_compute_capability(root_)==70&&ops::device_compute_capability(peer_)==70,
++                "SM70 peer accessibility");
++        CUDA_CHECK(cudaEventCreateWithFlags(&ready_,cudaEventDisableTiming));
++        {
++            DeviceBinding bind(peer_);
++            CUDA_CHECK(cudaStreamCreateWithFlags(&peer_stream_,cudaStreamNonBlocking));
++            CUDA_CHECK(cudaEventCreateWithFlags(&done_,cudaEventDisableTiming));
++            peer_x_=DeviceBuffer(std::size_t(k_)*max_cols_*2);
++        }
++        const int split=((n_/128+1)/2)*128;
++        init_shard(shards_[0],full,0,split,root_,on);
++        init_shard(shards_[1],full,split,n_-split,peer_,peer_stream_);
++        std::fprintf(stderr,"MUSE_HEAD_PEER rows=%d/%d k=%d tiled=%d\n",split,n_-split,k_,int(tiled_));
++    }
++    void project(const Tensor& x,Tensor& out,cudaStream_t on) {
++        require(x.ne[0]==k_&&out.ne[0]==n_&&out.ne[1]==x.ne[1]&&x.dtype==DType::BF16&&
++                out.dtype==DType::FP32&&takes(x.ne[1]),"projection geometry");
++        CUDA_CHECK(cudaEventRecord(ready_,on));
++        {
++            DeviceBinding bind(peer_);
++            CUDA_CHECK(cudaStreamWaitEvent(peer_stream_,ready_,0));
++            ops::detail::sm70::muse_draft_peer_copy(peer_x_.p,x.data,std::size_t(k_)*x.ne[1]*2,peer_stream_);
++            Tensor local(peer_x_.p,DType::BF16,{k_,x.ne[1]});
++            compute(shards_[1],local,peer_stream_);
++            ops::detail::sm70::muse_head_merge(out.data,shards_[1].output.p,shards_[1].rows,n_,
++                                               shards_[1].first,x.ne[1],peer_stream_);
++            CUDA_CHECK(cudaEventRecord(done_,peer_stream_));
++        }
++        compute(shards_[0],x,on);
++        ops::detail::sm70::muse_head_merge(out.data,shards_[0].output.p,shards_[0].rows,n_,
++                                           shards_[0].first,x.ne[1],on);
++        CUDA_CHECK(cudaStreamWaitEvent(on,done_,0));
++    }
++    void probe(const ops::SingleProjectionWeight& full,cudaStream_t on) {
++        DeviceBinding bind(root_);
++        DeviceBuffer in(std::size_t(k_)*max_cols_*2),a(std::size_t(n_)*max_cols_*4),b(std::size_t(n_)*max_cols_*4);
++        WorkspaceArena work(std::max<std::size_t>(1<<20,linear_bytes(full,max_cols_)+65536));
++        for(const auto [cols,sat]:std::array<std::pair<int,bool>,4>{{{1,false},{5,false},{8,false},{5,true}}}) {
++            const std::size_t nx=std::size_t(k_)*cols,ny=std::size_t(n_)*cols;
++            std::vector<std::uint16_t> host(nx);
++            for(std::size_t i=0;i<nx;++i)host[i]=std::uint16_t((i&1?0xbf00:0x3f00)+(i%37));
++            if(sat)host[3]=0x4780;
++            in.copy_from_host(host.data(),nx*2);
++            Tensor x(in.p,DType::BF16,{k_,cols}),ref(a.p,DType::FP32,{n_,cols}),test(b.p,DType::FP32,{n_,cols});
++            const auto serial=[&]{ops::linear(x,full.weight,ref,full.policy,work,on);};
++            const auto dual=[&]{project(x,test,on);};
++            serial();dual();CUDA_CHECK(cudaStreamSynchronize(on));
++            std::vector<float> ar(ny),br(ny);
++            a.copy_to_host(ar.data(),ny*4);b.copy_to_host(br.data(),ny*4);
++            std::size_t changed=0,nonfinite=0;
++            for(std::size_t i=0;i<ny;++i) {
++                changed+=std::bit_cast<std::uint32_t>(ar[i])!=std::bit_cast<std::uint32_t>(br[i]);
++                nonfinite+=!std::isfinite(ar[i])||!std::isfinite(br[i]);
++            }
++            std::fprintf(stderr,"MUSE_HEAD_PROBE rows=%d saturated=%d changed=%zu nonfinite=%zu\n",
++                         cols,int(sat),changed,nonfinite);
++            require(changed==0&&nonfinite==0,"numerical parity failed");
++            if(cols!=5||sat)continue;
++            cudaEvent_t ea=nullptr,eb=nullptr;
++            CUDA_CHECK(cudaEventCreate(&ea));CUDA_CHECK(cudaEventCreate(&eb));
++            try {
++                const auto timed=[&](const auto& f){
++                    for(int i=0;i<3;++i)f();
++                    std::array<float,5> samples{};
++                    for(auto& t:samples){
++                        CUDA_CHECK(cudaEventRecord(ea,on));
++                        for(int i=0;i<4;++i)f();
++                        CUDA_CHECK(cudaEventRecord(eb,on));CUDA_CHECK(cudaEventSynchronize(eb));
++                        CUDA_CHECK(cudaEventElapsedTime(&t,ea,eb));t*=250.0f;
++                    }
++                    std::sort(samples.begin(),samples.end());return samples[2];
++                };
++                const float old=timed(serial),next=timed(dual);
++                std::fprintf(stderr,"MUSE_HEAD_BENCH rows=5 full_us=%.3f peer_us=%.3f tiled=%d\n",old,next,int(tiled_));
++            } catch (...) {cudaEventDestroy(ea);cudaEventDestroy(eb);throw;}
++            cudaEventDestroy(ea);cudaEventDestroy(eb);
++        }
++    }
++};
+ 
+ struct GraphEntry {
+     DecodeGraphDefinition definition;
+@@ -227,6 +442,7 @@
+     std::vector<LayerPlan> layers;
+     kernels::TokenRows embedding;
+     ops::SingleProjectionWeight head;
++    std::unique_ptr<HeadPeer> head_peer;
+     const float* final_norm = nullptr;
+     DeviceBuffer inv_freq;
+     std::vector<std::uint32_t> positions;
+@@ -888,7 +1104,8 @@
+         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
+                              cudaStream_t on) {
+             // Select directly from the padded head. The public domain excludes every pad row.
+-            ops::linear(x, head.weight, logits, head.policy, work, on);
++            if(head_peer&&head_peer->takes(x.ne[1]))head_peer->project(x,logits,on);
++            else ops::linear(x, head.weight, logits, head.policy, work, on);
+         };
+         spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
+                                                   std::move(target), spine_options());
+@@ -1171,7 +1388,8 @@
+                  bool gemv_order = false, bool tiled_mlp = false) {
+         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
+         if (tiled_mlp) {
+-            return ops::detail::sm70::project_muse_mlp_tile(in, w.weight, out, *workspace, stream);
++            return ops::detail::sm70::project_muse_mlp_tile(
++                in, w.weight, out, *workspace, stream);
+         }
+         Tensor o(out, DType::FP32, {w.weight.n, t});
+         if (gemv_order && t > 1) {
+@@ -1276,7 +1494,11 @@
+             auto scope  = workspace->scope();
+             auto* plane = static_cast<float*>(
+                 workspace->alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
+-            project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
++            if(head_peer&&!gemv_order&&head_peer->takes(n)) {
++                Tensor in(const_cast<__nv_bfloat16*>(rows_x+std::int64_t(at)*hidden),DType::BF16,{hidden,n});
++                Tensor out(plane,DType::FP32,{padded_vocab,n});
++                head_peer->project(in,out,stream);
++            } else project(rows_x + std::int64_t(at) * hidden, head, plane, n, gemv_order);
+             kernels::softcap(plane, padded_vocab, vocab, n, multiplier, cap,
+                              static_cast<__nv_bfloat16*>(logits_bf16.p) +
+                                  std::int64_t(first + at) * vocab,
+@@ -2457,6 +2679,25 @@
+         }
+     }
+ 
++    // The loader placed the complete draft-up projections on the second
++    // rank only for the validated SM70 profile. Share the vocabulary head
++    // across that same pair when both have enough staging/runtime headroom.
++    if(compatible&&options.sequences==1&&model.dflash2()&&!model.dflash2()->layers.empty()) {
++        const RankBinding bind(device,0);
++        const bool peer_draft=memory_device(model.dflash2()->layers.front().up.weight.payload)==device.rank(1).device;
++        if(peer_draft&&HeadPeer::available(impl_->head,device)) {
++            try {
++                auto head=std::make_unique<HeadPeer>();
++                head->init(impl_->head,device,impl_->stream,true);
++                const char* hp=std::getenv("NINFER_MUSE_PARALLEL_PROBE");
++                if(hp&&std::string_view(hp)=="1")head->probe(impl_->head,impl_->stream);
++                impl_->head_peer=std::move(head);
++            } catch(const DeviceMemoryExhausted&) {
++                // The original full head was never modified.
++                std::fprintf(stderr,"MUSE_HEAD_PEER skipped: insufficient runtime memory\n");
++            }
++        }
++    }
+     if (mode == tile::Mode::disabled || !compatible) { return; }
+     const char* probe_env = std::getenv("NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE");
+     const bool probe = probe_env && std::string_view(probe_env) == "1";
+@@ -2537,6 +2778,7 @@
+     memory.workspace_bytes = impl.workspace_bytes + impl.mask_full.bytes +
+                              impl.full_stage_k.bytes + impl.full_stage_v.bytes +
+                              (team_ ? team_->exchange().device_bytes() : 0);
++    if (impl_->head_peer) {memory.workspace_bytes+=impl_->head_peer->resident_bytes(rank);}
+     if (!impl.root() && impl.receives_media) { memory.vision_encode_bytes += impl.media_row_bytes; }
+     return memory;
+ }
+--- a/src/models/muse_glimmer/model.cpp
++++ b/src/models/muse_glimmer/model.cpp
+@@ -10,6 +10,7 @@
+ #include "ops/common/device_tier.h"
+ 
+ #include <array>
++#include <algorithm>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -347,6 +348,8 @@
+             return b.direct(name, std::move(shape), QType::BF16);
+         };
+         DFlash2Ids& ids = dflash2_ids.emplace();
++        const bool bind_up=options.sm70_parallel_draft_up&&ranks==2&&h==6656&&
++            inner==19968&&fc.num_hidden_layers==5;
+         const std::string n = "dflash2/";
+         ids.context_norm = bf16(n + "context_norm", {h});
+         ids.final_norm   = bf16(n + "final_norm", {h});
+@@ -377,13 +380,38 @@
+             layer.value  = b.parameter(a + "value", {dkv, h}, {p + "attention_input"});
+             layer.output = b.parameter(a + "output", {h, dq}, {a + "output_input"});
+             layer.gate   = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+-            layer.up     = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
++            layer.up = b.parameter(p+"mlp/up",{inner,h},{p+"mlp_input"});
+             layer.down   = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+             layer.attention_projection = b.parameter(
+                 p + "attention_conv/kernel_projection", {coefficients, h}, {p + "attention_norm"});
+             layer.mlp_projection = b.parameter(p + "mlp_conv/kernel_projection",
+                                                {coefficients, h}, {p + "mlp_norm"});
+             ids.layers.push_back(layer);
++        }
++        // Place only unique, complete NVFP4 parents. No split K reductions,
++        // gathered columns, shared objects or alternative weight formats.
++        const auto complete=[&](WeightId id) {
++            const auto& x=b.at(id);
++            if(x.reference.binding.parts.size()!=1)return false;
++            const auto& part=x.reference.binding.parts.front();
++            const auto g=binder.geometry(part.object);
++            return g.format==QType::NVFP4&&g.layout==QuantLayout::BlockScaleK16M128x4&&
++                g.shape==x.reference.shape&&part.begin==0&&part.end==g.elements&&
++                std::all_of(x.uses.begin(),x.uses.end(),[](const auto& u){
++                    return !u.input_columns&&!u.hadamard_signs;
++                });
++        };
++        const auto unique_up=[&](WeightId id) {
++            const auto object=b.at(id).reference.binding.parts.front().object;
++            std::size_t references=0;
++            for(const auto& weight:b.weights)for(const auto& part:weight.reference.binding.parts)
++                references+=part.object==object;
++            return references==1;
++        };
++        if(bind_up&&std::all_of(ids.layers.begin(),ids.layers.end(),[&](const auto& l){
++            return complete(l.gate)&&complete(l.up)&&complete(l.down)&&unique_up(l.up);
++        })) {
++            for(const auto& layer:ids.layers)b.place(layer.up,1);
+         }
+     }
+     std::optional<AblationConfig> ablation_config;
+--- a/src/models/muse_glimmer/model.h
++++ b/src/models/muse_glimmer/model.h
+@@ -102,9 +102,12 @@
+     // Keeps the NVFP4 token table in pinned host memory mapped into the device, which the gathers
+     // read in place over the bus (--embedding-residency host), instead of in device memory.
+     bool host_embedding = false;
++    // The validated single-sequence SM70 serving profile materializes complete
++    // draft-up projections directly on the second rank.
++    bool sm70_parallel_draft_up = false;
+     // Tensor parallelism over the device context's ranks: each rank's relative share, one positive
+-    // weight per device (empty: one device). The drafter, the vision tower and the head stay on
+-    // rank 0.
++    // weight per device (empty: one device). The vision tower and full head stay
++    // on rank 0; SM70 peer draft-up placement is selected separately.
+     std::vector<double> tensor_split;
+ };
+ 
+--- a/src/models/dflash2/drafter.cpp
++++ b/src/models/dflash2/drafter.cpp
+@@ -1,6 +1,11 @@
+ #include "models/dflash2/drafter.h"
+ 
+ #include "core/device_launch.h"
++#include "core/device.h"
++#include "core/device_buffer.h"
++#include "core/qtype.h"
++#include "ops/common/device_tier.h"
++#include "ops/linear/sm70/muse_mlp_tile.h"
+ #include "core/nvtx.h"
+ #include "ninfer/ops/candidate_selector.h"
+ #include "ninfer/ops/dynamic_grouped_conv.h"
+@@ -15,6 +20,10 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <array>
+ #include <initializer_list>
+ #include <stdexcept>
+ #include <string>
+@@ -62,7 +71,198 @@
+     if (!condition) { throw std::invalid_argument("DFlash2 drafter: " + message); }
+ }
+ 
++// Only the Muse loader's validated peer placement enables this path;
++// ordinary DFlash2 operands remain on their original device.
++bool peer_up_bound(const Config& c,const Operands& p,int batch,int width) {
++    if(c.hidden_size!=6656||c.intermediate_size!=19968||c.num_hidden_layers!=5||
++       batch!=1||width>8||p.layers.empty())return false;
++    int current=-1;CUDA_CHECK(cudaGetDevice(&current));
++    const int peer=memory_device(p.layers.front().up.weight.payload);
++    return peer>=0&&peer!=current&&std::all_of(p.layers.begin(),p.layers.end(),[&](const auto& l){
++        return memory_device(l.up.weight.payload)==peer;
++    });
++}
++bool draft_probe_requested() {
++    const char* v=std::getenv("NINFER_MUSE_PARALLEL_PROBE");
++    return v && std::strcmp(v,"1")==0;
++}
++bool can_tile(std::span<const Weight> weights) {
++    std::size_t free=0,total=0,max_bytes=0;
++    CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    for(const auto& w:weights)max_bytes=std::max(max_bytes,std::size_t(w.payload_bytes));
++    return free>=max_bytes+(512ull<<20)&&
++        ops::detail::sm70::supports_muse_mlp_tiles(weights,true,true);
++}
++void project_mlp(const ops::SingleProjectionWeight& w,const Tensor& x,Tensor& out,
++                 WorkspaceArena& work,cudaStream_t stream,bool tiled) {
++    if(!tiled) return project(w,x,out,work,stream);
++    if(out.dtype==DType::FP32) {
++        ops::detail::sm70::project_muse_mlp_tile(x,w.weight,static_cast<float*>(out.data),work,stream);
++    } else {
++        require(out.dtype==DType::BF16,"Muse draft tiled MLP output type");
++        ops::detail::sm70::project_muse_mlp_tile_bf16(x,w.weight,out.data,work,stream);
++    }
++}
++
+ } // namespace
++
++// Exact projection parallelism, not a change to any dot-product K reduction:
++// rank 0 computes gate and rank 1 computes up for the same prepared BF16
++// activation. Only a 6656*W BF16 input and 19968*W FP32 result cross NVLink.
++// Events fork and rejoin the parent stream, including graph capture.
++struct Drafter::Peer {
++    int root=-1, rank=-1;
++    cudaStream_t stream=nullptr;
++    cudaEvent_t ready=nullptr,done=nullptr;
++    std::vector<ops::SingleProjectionWeight> weights;
++    DeviceBuffer input,output;
++    std::unique_ptr<WorkspaceArena> work;
++    bool tiled=false;
++    int max_cols=0;
++    ~Peer() {
++        if (rank>=0) {
++            DeviceBinding bind(rank);
++            if(stream) (void)cudaStreamSynchronize(stream);
++            if(done)(void)cudaEventDestroy(done);
++            if(stream)(void)cudaStreamDestroy(stream);
++            work.reset();
++            input=DeviceBuffer{};output=DeviceBuffer{};
++        }
++        if(ready&&root>=0) {DeviceBinding bind(root);(void)cudaEventDestroy(ready);}
++    }
++    void init(const Operands& p,int cols,bool use_tiles) {
++        tiled=use_tiles;max_cols=cols;
++        CUDA_CHECK(cudaGetDevice(&root));
++        rank=memory_device(p.layers.front().up.weight.payload);
++        require(rank>=0&&rank!=root,"Muse draft up must be peer local");
++        int p01=0,p10=0;
++        CUDA_CHECK(cudaDeviceCanAccessPeer(&p01,root,rank));
++        CUDA_CHECK(cudaDeviceCanAccessPeer(&p10,rank,root));
++        require(p01&&p10&&ops::device_compute_capability(root)==70&&
++                ops::device_compute_capability(rank)==70,"Muse draft projection parallelism requires peer-connected SM70");
++        CUDA_CHECK(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
++        DeviceBinding bind(rank);
++        CUDA_CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
++        CUDA_CHECK(cudaEventCreateWithFlags(&done,cudaEventDisableTiming));
++        std::size_t bytes=0,scratch=1u<<20;
++        require(std::all_of(p.layers.begin(),p.layers.end(),[&](const auto& l){
++            return memory_device(l.up.weight.payload)==rank;
++        }),"Muse draft up placement must be uniform");
++        for(const auto& l:p.layers) {
++            const auto& w=l.up.weight;
++            require(w.qtype==QType::NVFP4&&w.n==19968&&w.k==6656&&w.payload&&
++                    w.payload_bytes>0&&!w.input_columns&&!w.output_rows,
++                    "Muse draft peer supports only unchanged complete NVFP4 up matrices");
++            bytes+=w.payload_bytes;
++            scratch=std::max(scratch,linear_bytes(l.up,cols)+std::size_t(w.k)*cols*2+65536);
++        }
++        const auto input_bytes=std::size_t(6656)*cols*2;
++        const auto output_bytes=std::size_t(19968)*cols*4;
++        std::size_t free=0,total=0;
++        CUDA_CHECK(cudaMemGetInfo(&free,&total));
++        require(free>=scratch+input_bytes+output_bytes+(64ull<<20),
++                "Muse draft peer has insufficient workspace headroom");
++        weights.reserve(p.layers.size());
++        for(const auto& l:p.layers)weights.push_back(l.up);
++        if(tiled) {
++            std::vector<Weight> peer_weights;
++            for(const auto& w:weights)peer_weights.push_back(w.weight);
++            ops::detail::sm70::prepare_muse_mlp_tiles(peer_weights,1,false,stream,true);
++        }
++        input=DeviceBuffer(input_bytes);output=DeviceBuffer(output_bytes);
++        work=std::make_unique<WorkspaceArena>(scratch);
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        std::fprintf(stderr,"MUSE_DRAFT_PEER root=%d peer=%d matrices=%zu weights_bytes=%zu workspace_bytes=%zu tiled=%d bound=%d\n",
++                     root,rank,weights.size(),bytes,scratch,int(tiled),1);
++    }
++    void start(std::size_t layer,const Tensor& x,Tensor& up,cudaStream_t on) {
++        require(x.ne[1]<=max_cols,"Muse draft peer column count");
++        CUDA_CHECK(cudaEventRecord(ready,on));
++        DeviceBinding bind(rank);
++        CUDA_CHECK(cudaStreamWaitEvent(stream,ready,0));
++        const auto nx=std::size_t(x.ne[0])*x.ne[1]*2;
++        const auto nu=std::size_t(up.ne[0])*up.ne[1]*4;
++        ops::detail::sm70::muse_draft_peer_copy(input.p,x.data,nx,stream);
++        Tensor local_x(input.p,DType::BF16,{x.ne[0],x.ne[1]});
++        Tensor local_up(output.p,DType::FP32,{up.ne[0],up.ne[1]});
++        project_mlp(weights.at(layer),local_x,local_up,*work,stream,tiled);
++        ops::detail::sm70::muse_draft_peer_copy(up.data,output.p,nu,stream);
++        CUDA_CHECK(cudaEventRecord(done,stream));
++    }
++    void join(cudaStream_t on){CUDA_CHECK(cudaStreamWaitEvent(on,done,0));}
++    void probe(const Operands& p) {
++        DeviceBinding bind(root);
++        cudaStream_t on=nullptr;cudaEvent_t a=nullptr,b=nullptr;
++        CUDA_CHECK(cudaStreamCreateWithFlags(&on,cudaStreamNonBlocking));
++        CUDA_CHECK(cudaEventCreate(&a));CUDA_CHECK(cudaEventCreate(&b));
++        try {
++            const int cols=std::min(max_cols,5);
++            const auto& layer=p.layers.front();
++            DeviceBuffer reference_weight;
++            auto local_up=layer.up;
++            {
++                auto& w=local_up.weight;
++                const auto orig=reinterpret_cast<std::uintptr_t>(w.payload);
++                reference_weight=DeviceBuffer(w.payload_bytes);
++                auto* dst=static_cast<std::byte*>(reference_weight.p);
++                CUDA_CHECK(cudaMemcpyPeerAsync(dst,root,w.payload,rank,w.payload_bytes,on));
++                CUDA_CHECK(cudaStreamSynchronize(on));
++                const auto relocate=[&](const void* ptr)->const void* {
++                    if(!ptr)return nullptr;
++                    const auto at=reinterpret_cast<std::uintptr_t>(ptr);
++                    require(at>=orig&&at-orig<w.payload_bytes,"bound up probe plane offset");
++                    return dst+(at-orig);
++                };
++                w.qdata=relocate(w.qdata);w.qhigh=relocate(w.qhigh);w.scales=relocate(w.scales);
++                w.weight_divisors=relocate(w.weight_divisors);w.payload=dst;
++            }
++            const std::size_t nx=std::size_t(6656)*cols,ny=std::size_t(19968)*cols;
++            DeviceBuffer xb(nx*2),g0(ny*4),u0(ny*4),g1(ny*4),u1(ny*4);
++            WorkspaceArena rootwork(std::max<std::size_t>(1<<20,linear_bytes(layer.up,cols)+nx*2+65536));
++            Tensor x(xb.p,DType::BF16,{6656,cols});
++            Tensor ga(g0.p,DType::FP32,{19968,cols}),ua(u0.p,DType::FP32,{19968,cols});
++            Tensor gb(g1.p,DType::FP32,{19968,cols}),ub(u1.p,DType::FP32,{19968,cols});
++            const auto seq=[&]{project_mlp(layer.gate,x,ga,rootwork,on,tiled);project_mlp(local_up,x,ua,rootwork,on,tiled);};
++            const auto par=[&]{start(0,x,ub,on);project_mlp(layer.gate,x,gb,rootwork,on,tiled);join(on);};
++            std::vector<std::uint16_t> host(nx);
++            std::vector<std::uint32_t> ref(ny),actual(ny);
++            for(int sat=0;sat<2;++sat) {
++                for(std::size_t i=0;i<nx;++i) host[i]=std::uint16_t((i&1?0xbf00:0x3f00)+(i%37));
++                if(sat)host[3]=0x4780;
++                xb.copy_from_host(host.data(),nx*2);
++                seq();par();CUDA_CHECK(cudaStreamSynchronize(on));
++                std::size_t changed=0;
++                for(const auto pair:{std::pair<const DeviceBuffer*,const DeviceBuffer*>{&g0,&g1},{&u0,&u1}}) {
++                    pair.first->copy_to_host(ref.data(),ny*4);
++                    pair.second->copy_to_host(actual.data(),ny*4);
++                    for(std::size_t i=0;i<ny;++i)changed+=ref[i]!=actual[i];
++                }
++                require(changed==0,"Muse draft peer exact projection probe changed values");
++                std::fprintf(stderr,"MUSE_DRAFT_PEER_PROBE rows=%d saturated=%d changed=%zu\n",cols,sat,changed);
++            }
++            xb.copy_from_host(host.data(),nx*2); // restore normal values for timing
++            for(std::size_t i=0;i<nx;++i)host[i]=std::uint16_t((i&1?0xbf00:0x3f00)+(i%37));
++            xb.copy_from_host(host.data(),nx*2);
++            const auto timed=[&](const auto& f){
++                for(int i=0;i<5;++i)f();
++                std::array<float,7> samples{};
++                for(auto& us:samples) {
++                    CUDA_CHECK(cudaEventRecord(a,on));
++                    for(int i=0;i<8;++i)f();
++                    CUDA_CHECK(cudaEventRecord(b,on));CUDA_CHECK(cudaEventSynchronize(b));
++                    CUDA_CHECK(cudaEventElapsedTime(&us,a,b));us*=125.0f;
++                }
++                std::sort(samples.begin(),samples.end());return samples[3];
++            };
++            const auto serial=timed(seq),parallel=timed(par);
++            std::fprintf(stderr,"MUSE_DRAFT_PEER_BENCH rows=%d sequential_us=%.3f parallel_us=%.3f tiled=%d\n",
++                         cols,serial,parallel,int(tiled));
++        } catch (...) { (void)cudaStreamSynchronize(on);cudaEventDestroy(a);cudaEventDestroy(b);cudaStreamDestroy(on);throw; }
++        cudaEventDestroy(a);cudaEventDestroy(b);cudaStreamDestroy(on);
++    }
++};
++
++Drafter::~Drafter()=default;
+ 
+ Drafter::Drafter(const Config& config, Operands operands, Target target,
+                  std::uint32_t max_context, std::int32_t max_batch, std::int32_t max_width)
+@@ -85,6 +285,35 @@
+     require(max_batch_ >= 1 && max_batch_ <= 8, "at most eight rows a call");
+     require(max_width_ >= 2 && std::uint32_t(max_width_) <= c.block_size,
+             "a block of 2..block_size columns");
++    if(peer_up_bound(c,p_,max_batch_,max_width_)) {
++        require(ops::current_device_compute_capability()==70,"Muse draft peer is SM70 only");
++        std::vector<Weight> root_weights,peer_weights;
++        for(const auto& layer:p_.layers) {
++            for(const auto* w:{&layer.gate.weight,&layer.up.weight,&layer.down.weight}) {
++                require(w->qtype==QType::NVFP4&&!w->input_columns&&!w->output_rows,
++                        "Muse draft peer expects complete NVFP4 matrices");
++            }
++            root_weights.push_back(layer.gate.weight);root_weights.push_back(layer.down.weight);
++            peer_weights.push_back(layer.up.weight);
++        }
++        // Preflight both devices before mutating any resident weight plane.
++        bool tile=can_tile(root_weights);
++        {
++            DeviceBinding bind(memory_device(peer_weights.front().payload));
++            tile=tile&&can_tile(peer_weights);
++        }
++        if(tile) {
++            cudaStream_t init=nullptr;CUDA_CHECK(cudaStreamCreateWithFlags(&init,cudaStreamNonBlocking));
++            try {
++                ops::detail::sm70::prepare_muse_mlp_tiles(root_weights,0,draft_probe_requested(),init,true);
++                CUDA_CHECK(cudaStreamDestroy(init));
++            } catch (...) {(void)cudaStreamDestroy(init);throw;}
++            tiled_mlp_=true;
++            std::fprintf(stderr,"MUSE_DRAFT_TILED matrices=%zu\n",root_weights.size());
++        }
++        peer_=std::make_unique<Peer>();peer_->init(p_,max_width_*max_batch_,tiled_mlp_);
++        if(draft_probe_requested())peer_->probe(p_);
++    }
+ }
+ 
+ void Drafter::materialize(const ContextCall& call, std::span<const CyclicKVCacheLayerView> ring,
+@@ -241,12 +470,21 @@
+             const Tensor x = prepared.view({h, columns});
+             Tensor gate    = work.alloc(DType::FP32, {inner, columns});
+             Tensor up      = work.alloc(DType::FP32, {inner, columns});
+-            project_together({{&layer.gate, &gate}, {&layer.up, &up}}, x, work, stream);
++            if(peer_) {
++                peer_->start(l,x,up,stream);
++                project_mlp(layer.gate,x,gate,work,stream,tiled_mlp_);
++                peer_->join(stream);
++            } else if(tiled_mlp_) {
++                project_mlp(layer.gate,x,gate,work,stream,true);
++                project_mlp(layer.up,x,up,work,stream,true);
++            } else {
++                project_together({{&layer.gate, &gate}, {&layer.up, &up}}, x, work, stream);
++            }
+             Tensor product = work.alloc(DType::BF16, {inner, columns});
+             ops::silu_mul(gate, up, product, stream);
+             Tensor down      = work.alloc(DType::BF16, {h, w, b});
+             Tensor down_flat = down.view({h, columns});
+-            project(layer.down, product, down_flat, work, stream);
++            project_mlp(layer.down, product, down_flat, work, stream, tiled_mlp_);
+             ops::dynamic_grouped_conv(down, coefficients, layer.mlp_base, 1, residual, stream);
+         }
+     }
+@@ -347,7 +585,11 @@
+                      std::max(head_bytes, ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
+                  plane(rank, masks, 2) +
+                      std::max(linear_bytes(p.selector_projection, dim(masks)), selector));
+-    return base + std::max({attention, mlp, tail}) + kSlack;
++    // Narrow prepared P8 plane and flags; existing wide/generic workspace
++    // accounting remains unchanged for every ordinary drafter.
++    const std::size_t packed = peer_up_bound(c,p,batch,width) ?
++        std::size_t(std::max(h,inner))*cells*3+1024 : 0;
++    return base + std::max({attention, mlp, tail}) + kSlack + packed;
+ }
+ 
+ } // namespace ninfer::models::dflash2
+--- a/src/models/dflash2/drafter.h
++++ b/src/models/dflash2/drafter.h
+@@ -25,6 +25,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <span>
++#include <memory>
+ #include <vector>
+ 
+ namespace ninfer::models::dflash2 {
+@@ -59,6 +60,7 @@
+     // block.
+     Drafter(const Config& config, Operands operands, Target target, std::uint32_t max_context,
+             std::int32_t max_batch, std::int32_t max_width);
++    ~Drafter();
+ 
+     void materialize(const ContextCall& call, std::span<const CyclicKVCacheLayerView> ring,
+                      WorkspaceArena& work, cudaStream_t stream) const;
+@@ -84,6 +86,9 @@
+     [[nodiscard]] const Operands& operands() const noexcept { return p_; }
+ 
+ private:
++    struct Peer;
++    std::unique_ptr<Peer> peer_;
++    bool tiled_mlp_ = false;
+     const Config& config_;
+     Operands p_;
+     Target target_;
+--- a/src/runtime/engine/muse_glimmer_core.cpp
++++ b/src/runtime/engine/muse_glimmer_core.cpp
+@@ -7,6 +7,7 @@
+ #include "models/expert_parallel.h"
+ #include "models/kv_storage_name.h"
+ #include "models/muse_glimmer/kv_format.h"
++#include "ops/common/device_tier.h"
+ #include "runtime/contract/lookup_draft.h"
+ #include "runtime/engine/cuda_graph_mode.h"
+ #include "runtime/engine/diagnostics.h"
+@@ -15,6 +16,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <set>
+ #include <stdexcept>
+ #include <variant>
+@@ -153,6 +155,26 @@
+         if (load.tensor_split.size() != device.size()) {
+             throw std::invalid_argument("--tensor-split: one share per device");
+         }
++    }
++    // The measured dual-V100 single-sequence 1M K8V4 profile. Only this
++    // placement changes the artifact's complete draft-up matrices to rank 1;
++    // every other model/sequence/draft/cache profile retains its prior placement.
++    const bool split_3to5=load.tensor_split.size()==2&&
++        std::abs(load.tensor_split[0]*5.0-load.tensor_split[1]*3.0) <=
++            1e-6*std::max(load.tensor_split[0]*5.0,load.tensor_split[1]*3.0);
++    load.sm70_parallel_draft_up = dflash2&&speculative.draft_tokens==4&&
++        options.max_concurrency==1&&options.max_context==1048576&&options.prefill_chunk==512&&
++        options.kv_cache==KvCacheStorage::Fp8KeyNvfp4Value&&load.host_embedding&&split_3to5&&
++        options.tensor_parallel&&options.tensor_parallel_transport==TensorParallelTransport::PeerWrite&&
++        device.size()==2&&device.peer_access(0,1)&&device.peer_access(1,0)&&
++        ops::device_compute_capability(device.rank(0).device)==70&&
++        ops::device_compute_capability(device.rank(1).device)==70&&
++        !options.nvfp4_w4a8_int&&!options.fast_prefill&&!speculative.draft_gemv_order&&!speculative.draft_tree;
++    if(load.sm70_parallel_draft_up) {
++        const auto available=rank_free_bytes(device);
++        load.sm70_parallel_draft_up=std::all_of(available.begin(),available.end(),[](auto bytes){
++            return bytes>=15500ull*1024*1024;
++        });
+     }
+     auto model = mg::load_model(reader, load, device, &options.startup_observer);
+     device.synchronize();

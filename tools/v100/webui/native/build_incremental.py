@@ -11,8 +11,8 @@ import subprocess
 
 here=Path(__file__).resolve().parent
 stage=here.parents[3]
-root, work = map(lambda p:Path(p).resolve(), argv[1:])
-build = root / "build-v100-duo/muse-glimmer-sm70/build-sm70"
+root, work = map(lambda p:Path(p).resolve(), argv[1:3])
+build = Path(argv[3]).resolve() if len(argv)==4 else root / "build-v100-duo/muse-glimmer-sm70/build-sm70"
 work.mkdir(parents=True,exist_ok=True)
 cache={key.split(":",1)[0]:val for row in (build/"CMakeCache.txt").read_text().splitlines()
        if row and row[0] not in "#/" and "=" in row for key,val in [row.split("=",1)]}

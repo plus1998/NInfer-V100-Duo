@@ -33,6 +33,12 @@ run "model=$tmp/Muse.ninfer" --kv-dtype k8v4 >"$tmp/args"
 [[ $(last_value --max-context) == 1048576 && $(last_value --kv-dtype) == k8v4 ]]
 [[ $(last_value --tensor-split) == 3,7 && $(last_value --prefill-chunk) == 512 ]]
 [[ $(last_value --embedding-residency) == host ]]
+run "model=$tmp/Muse.ninfer" draft-tokens=4 --kv-dtype k8v4 >"$tmp/args"
+[[ $(last_value --tensor-split) == 3,5 && $(last_value --draft-tokens) == 4 ]]
+run "model=$tmp/Muse.ninfer" draft-tokens=15 --kv-dtype k8v4 >"$tmp/args"
+[[ $(last_value --tensor-split) == 3,7 && $(last_value --draft-tokens) == 15 ]]
+run "model=$tmp/Muse.ninfer" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 >"$tmp/args"
+[[ $(last_value --tensor-split) == 3,7 ]]
 run "model=$tmp/Muse.ninfer" --kv-dtype k8v4 --max-context 262144 >"$tmp/args"
 [[ $(last_value --max-context) == 262144 ]]; exclude --tensor-split
 run "model=$tmp/Muse.ninfer" --kv-dtype k8v4 --kv-dtype fp16 >"$tmp/args"

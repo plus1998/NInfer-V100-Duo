@@ -40,8 +40,8 @@ SHA-256 is 6bebf193df6808a0d0d500f57deab196e4d1cd323c0e10bf76e2d8201deb934d.
 The launcher selects the backend by the artifact header. Defaults for Muse are
 two devices (0,1), peer-write transport, FP16 KV with 32,768 context, one
 request and drafting off. Selecting --kv-dtype k8v4 changes the default
-context to 1,048,576 tokens, with 512-token prefill chunks, a 3:7 MLP split,
-and host-resident token embeddings. Other KV profiles and Qwen are unchanged.
+context to 1,048,576 tokens, with 512-token prefill chunks, a 3:7 MLP split
+(3:5 with DFlash2 K4), and host-resident token embeddings. Other KV profiles and Qwen are unchanged.
 An explicit --max-context still overrides the default.
 
 The default listener is 127.0.0.1:8080. GET / serves the embedded WebUI.
@@ -64,7 +64,7 @@ original entry point as follows (text-only without draft remains the default):
 
     tools/v100/ninfer-v100-duo.sh \
       model="$HOME/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer" \
-      draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512
+      draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,5 --vision --vision-max-merged 512
 
 This keeps the HTTP listener on loopback. Use an authorized private proxy
 (Tailscale Serve) or an SSH tunnel rather than binding an unauthenticated
@@ -96,7 +96,34 @@ tool-result round trip. DFlash2 accepted 122/196 proposed tokens on that run.
 Both GPUs reached 100% in the same sampling window. These results cover the
 earlier 32K single-request profile, not video or concurrency.
 
-## SM70 MLP layout A/B
+## SM70 NVFP4 execution
+
+For the documented 1M K8V4, 3:5, DFlash2 K4, single-request
+dual-V100 profile, the complete draft-up matrices are placed directly on the
+second device and the two independent gate/up projections execute together.
+The vocabulary head uses independent 128-row-aligned shards for narrow
+target and draft projections, retaining its original full head for wider
+calls. Each projection keeps its original K dimension and FP32 accumulation
+order. The peer copies and joins are CUDA-graph compatible.
+
+The compatible narrow MLP path prepares BF16 activations once in P8 FP16.
+A guard detects any value beyond FP16; normal inputs take a compact kernel,
+while overflow inputs take the exact saturation-corrected path with the
+original operation order. No on-disk weight codes, scales, divisors or
+quantization are changed. Other profiles retain their existing supported
+routes, and optional head sharding is skipped when staging headroom is
+insufficient.
+
+Reproduce the documented synthetic decode and fixed uncached context
+benchmarks through an idle loopback instance, at the power limit explicitly
+chosen for the comparison:
+
+    python3 tools/v100/bench_muse_decode.py --port 18093 --expected-power 300 --output muse-decode.json
+    python3 tools/v100/bench_muse_1m_serving.py --port 18093 --output muse-context.json
+
+The scripts do not change GPU power policy or start/stop the server.
+
+### Isolated target MLP layout validation
 
 The tiled route is enabled automatically for compatible two-V100 Muse NVFP4
 profiles. It targets the NVFP4 text model's `gate+up` and `down` projections on two V100s.
@@ -109,7 +136,7 @@ preserved. Both GPUs are checked before modifying any weights. Automatic mode
 retains the original route if the devices, options, rank-local weight format
 or staging headroom are incompatible. Qwen, other devices, single-device Muse,
 and nonstandard projection modes are unchanged. An explicit
-`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` selects the original route.
+`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` selects the original target MLP reader.
 An explicit `NINFER_EXPERIMENT_MUSE_MLP_TILE=1` requires tiling and reports
 incompatible settings as errors. Restart the instance after changing this setting.
 
@@ -127,7 +154,7 @@ script doesn't start, stop or reconfigure any process.
 
     # A: normal layout, sample a fresh test process.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=0 tools/v100/ninfer-v100-duo.sh \
-      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512 \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \
       --port 18093 > muse-tile-a.log 2>&1
     # In another terminal, after /health is ready:
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode A \
@@ -136,7 +163,7 @@ script doesn't start, stop or reconfigure any process.
     # B: repack, with 24 fail-closed tests of real SM70 projection outputs at startup.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=1 NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE=1 \
       tools/v100/ninfer-v100-duo.sh \
-      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --vision --vision-max-merged 512 \
+      model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \
       --port 18093 > muse-tile-b.log 2>&1
     # In another terminal, after /health is ready:
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode B \
@@ -148,7 +175,7 @@ settings before interpreting performance; the benchmark includes an initial
 warm-up, three different inputs in each workload, and one identical repeat.
 It compares output bytes and draft counters rather than comparing screenshots
 or claimed output rates. The startup probe is optional for the layout itself
-but required for the B test. GPU-timeline and sample-memory results in the
-[README](../README.md#sm70-mlp-weight-layout-ab) came from a separate
-Nsight capture and driver sampling, not from the default HTTP benchmark timer.
+but required for the B test. Use the 3:7 profile here to isolate the target MLP layout from the dedicated
+3:5 peer-draft and head-sharding path. The latest serving measurements use
+the distinct documented production profile in the [README](../README.md#muse-glimmer-15-30b-nvfp4).
 This does not establish speed at a fully occupied 1M window.
