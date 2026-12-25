@@ -84,7 +84,8 @@ static_assert(!has_staging_headroom(1, 2));
 int main() {
     for (auto [n,k] : {std::pair{128,64},std::pair{256,192},std::pair{384,256}}) { check(n,k); }
     for (auto [n,k] : {std::pair{11776,6656},std::pair{28160,6656},
-                       std::pair{6656,5888},std::pair{6656,14080}}) {
+                       std::pair{6656,5888},std::pair{6656,14080},
+                       std::pair{4352,6656},std::pair{6656,2048}}) {
         assert(code_at(n-1,k/64-1,k/64,31) + 1 == std::size_t(n) * k / 2);
         assert(scale_at(n-1,k/64-1,k/64) + 4 == std::size_t(n) * k / 16);
         assert(code_at(0,0,k/64,0) == 0 && scale_at(0,0,k/64) == 0);

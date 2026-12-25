@@ -604,7 +604,8 @@ static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, flo
         // On the measured Muse geometry use exact fixed-shape K stripes and
         // a single prepared narrow P8 activation. Unsupported shapes retain
         // the original tiled reader, and wide prefill is unchanged.
-        const bool supported = (w.k == 6656 && w.n % 32 == 0) ||
+        const bool attention_shape=(w.k==6656&&w.n==4352)||(w.k==2048&&w.n==6656);
+        const bool supported = attention_shape || (w.k == 6656 && w.n % 32 == 0) ||
             (w.n == 6656 && (w.k == 5888 || w.k == 7424 || w.k == 12544 ||
                              w.k == 14080 || w.k == 19968));
         if (supported) {
@@ -616,7 +617,7 @@ static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, flo
                 const auto groups=w.k*x.tokens/8;
                 auto* data=static_cast<std::uint16_t*>(workspace.alloc_bytes(static_cast<std::size_t>(w.k)*x.tokens*2).data);
                 auto* beyond=static_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(w.k/64)*x.tokens).data);
-                const bool measured_fast_shape=(w.k==6656&&(w.n==14848||w.n==25088||w.n==19968))||
+                const bool measured_fast_shape=attention_shape||(w.k==6656&&(w.n==14848||w.n==25088||w.n==19968))||
                     (w.n==6656&&(w.k==7424||w.k==12544||w.k==19968));
                 if(fast&&out&&measured_fast_shape) {
                     any=static_cast<unsigned*>(workspace.alloc_bytes(sizeof(unsigned)).data);
@@ -645,6 +646,7 @@ static void project_muse_mlp_tile_impl(const Tensor& input, const Weight& w, flo
                 }
                 CUDA_CHECK(cudaGetLastError());
             };
+            if(w.k==2048) return opt.template operator()<2048,8>();
             if(w.k==6656) return opt.template operator()<6656,8>();
             if(w.k==5888) return opt.template operator()<5888,8>();
             if(w.k==7424) return opt.template operator()<7424,8>();
@@ -793,6 +795,28 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
     CUDA_CHECK(cudaStreamSynchronize(stream));
     std::fprintf(stderr, "MUSE_TILE_ENABLED rank=%zu matrices=%zu scratch_bytes=%zu resident_extra=0\n",
                  rank, weights.size(), max_scratch);
+}
+
+
+// Attention matrices have their own optional all-rank preflight. Repacking
+// changes no payload size, quantization, divisor, or wide/prompt matrix
+// product; it only changes the local code/scale addresses.
+void prepare_muse_attention_tiles(std::span<const Weight> weights,std::size_t rank,
+                                  bool probe,cudaStream_t stream) {
+    const auto max_scratch=validate_tile_set(weights);
+    DeviceBuffer scratch(max_scratch);
+    for(std::size_t i=0;i<weights.size();++i) {
+        const auto& w=weights[i];
+        if(probe&&i<2) {
+            Probe p(w,stream);
+            p.reference();
+            repack(w,check_geometry(w),scratch,stream);
+            p.compare(rank,i==0?"qkvg":"output",true,"MUSE_ATTN_TILE_PROBE");
+        } else repack(w,check_geometry(w),scratch,stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::fprintf(stderr,"MUSE_ATTN_TILE_ENABLED rank=%zu matrices=%zu scratch_bytes=%zu resident_extra=0\n",
+                 rank,weights.size(),max_scratch);
 }
 
 } // namespace ninfer::ops::detail::sm70

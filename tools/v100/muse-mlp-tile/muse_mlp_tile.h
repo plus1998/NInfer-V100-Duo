@@ -16,6 +16,7 @@ namespace ninfer::ops::detail::sm70 {
 [[nodiscard]] bool supports_muse_mlp_tiles(std::span<const Weight> weights, bool check_headroom, bool independent = false);
 void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, bool probe,
                             cudaStream_t stream, bool independent = false);
+void prepare_muse_attention_tiles(std::span<const Weight> weights, std::size_t rank, bool probe, cudaStream_t stream);
 void project_muse_mlp_tile(const Tensor& x, const Weight& w, float* out, WorkspaceArena& scratch,
                            cudaStream_t stream);
 void project_muse_mlp_tile_bf16(const Tensor& x, const Weight& w, void* out, WorkspaceArena& scratch,

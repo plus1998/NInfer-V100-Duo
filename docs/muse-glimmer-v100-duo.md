@@ -115,6 +115,21 @@ quantization are changed. Other profiles retain their existing supported
 routes, and optional head sharding is skipped when staging headroom is
 insufficient.
 
+The rank-local text QKVG (4,352 by 6,656) and attention-output
+(6,656 by 2,048) NVFP4 A16 projections use the same exact tile ordering
+when both ranks have compatible independent parents and enough temporary
+repacking space. The prompt projection keeps its original FP16/FP32
+matrix product, and the narrow projection preserves the original logical
+K stripes and overflow correction. No additional resident weight copy is
+needed.
+
+On SM70 the K8V4 full-attention decode loader expands the existing FP8
+key codes and NVFP4 value codes directly into FP16 pairs. Finite code-scale
+products round at the same FP16 boundary as the scalar path; exceptional
+encodings fall back to the original decoder. The attention split sizes,
+causal visibility, query/softmax arithmetic and cache storage stay the
+same. Other cache formats and architectures use their existing routes.
+
 For the 512-token target down projection with 12,544 input features and
 6,656 output features, cuBLASLt 12.9.2 can group two complete 1,280-row FP16
 weight slabs while keeping the existing four-way K partition and FP32
@@ -132,26 +147,40 @@ chosen for the comparison:
 
 The scripts do not change GPU power policy or start/stop the server.
 
-### Isolated target MLP layout validation
+### Isolated target projection layout validation
 
 The tiled route is enabled automatically for compatible two-V100 Muse NVFP4
-profiles. It targets the NVFP4 text model's `gate+up` and `down` projections on two V100s.
+profiles. It targets the NVFP4 text model's `gate+up`, `down`, and the
+compatible rank-local QKVG/output projections on two V100s.
 It repacks the codes and scales byte for byte when loading the rank-local
 weights. The original artifact and FP32 divisors are unchanged. The process
-uses temporary staging (about 101 MiB on the larger shard in this profile),
+uses temporary staging (about 90 MiB on the larger MLP shard and 16 MiB
+for attention in this profile, at separate times),
 then releases it; the baseline reader and layout are not duplicated in VRAM.
 The existing BF16/FP16 Tensor Core computation and FP32 across-GPU sum are
 preserved. Both GPUs are checked before modifying any weights. Automatic mode
 retains the original route if the devices, options, rank-local weight format
 or staging headroom are incompatible. Qwen, other devices, single-device Muse,
 and nonstandard projection modes are unchanged. An explicit
-`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` selects the original target MLP reader.
+`NINFER_EXPERIMENT_MUSE_MLP_TILE=0` selects the original target projection readers.
 An explicit `NINFER_EXPERIMENT_MUSE_MLP_TILE=1` requires tiling and reports
 incompatible settings as errors. Restart the instance after changing this setting.
 
 Run the layout test with a host C++20 compiler, no CUDA or model required:
 
     tests/test_muse_mlp_tile_layout.sh
+
+After building the pinned Muse backend, an idle GPU can run the standalone
+K8V4 expansion check (no model weights or server are loaded):
+
+    source=build-v100-duo/muse-glimmer-sm70/ninfer-all-9454cece13c9f01d855e9357646e0c903c5344a5
+    /usr/local/cuda-12.9/bin/nvcc -O3 -std=c++20 -arch=sm_70 \
+      -DNINFER_TIER_VOLTA=1 -I"$source/src" -I"$source/include" \
+      tools/v100/muse-sm70-k8v4-probe.cu -o /tmp/muse-sm70-k8v4-probe
+    /tmp/muse-sm70-k8v4-probe
+
+The check compares exact packed and scalar FP16 results for every FP8
+byte/half-scale combination and every NVFP4 byte/scale combination.
 
 For the real-weight comparison, use the same verified artifact and native
 backend for both phases. Use **two idle V100s** and a dedicated loopback port.

@@ -1,0 +1,197 @@
+--- a/src/models/muse_glimmer/executor.cpp
++++ b/src/models/muse_glimmer/executor.cpp
+@@ -404,6 +404,7 @@
+     static constexpr int kNarrowPassRows = 64;
+     bool prompt_routes = false;
+     bool mlp_tiled = false;
++    bool attention_tiled = false;
+     struct PromptRoutes {
+         Impl& impl;
+         PromptRoutes(Impl& i, int rows) : impl(i) {
+@@ -891,6 +892,27 @@
+         return weights;
+     }
+
++
++    [[nodiscard]] std::vector<Weight> attention_tile_weights() const {
++        // This path is optional, and only full local A16 NVFP4 parents of the
++        // measured Muse text attention geometry qualify. The two attention
++        // ranks must both pass the same all-local, non-aliasing preflight.
++        if (hidden != 6656 || qkvg_rows != 4352 || kv_heads != 1 ||
++            query_heads * head_dim != 2048) return {};
++        std::vector<Weight> weights;
++        weights.reserve(2 * layers.size());
++        for (const auto& p : layers) {
++            if (p.qkvg.policy != ops::LinearPolicy::A16Only ||
++                p.output.policy != ops::LinearPolicy::A16Only ||
++                p.qkvg.weight.qtype != QType::NVFP4 || p.output.weight.qtype != QType::NVFP4 ||
++                p.qkvg.weight.n != 4352 || p.qkvg.weight.k != 6656 ||
++                p.output.weight.n != 6656 || p.output.weight.k != 2048) return {};
++            weights.push_back(p.qkvg.weight);
++            weights.push_back(p.output.weight);
++        }
++        return weights;
++    }
++
+     ~Impl() { ninfer::wait_for_stream(stream); }
+
+     // ---- Media ------------------------------------------------------------------------------------
+@@ -1473,10 +1495,10 @@
+             auto scope = workspace->scope();
+             auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+             if (team != nullptr) {
+-                if (kv_heads > 0) { project(gated, p.output, team->partial(rank), t); }
++                if (kv_heads > 0) { project(gated, p.output, team->partial(rank), t, false, attention_tiled); }
+                 team->exchange(rank, y, std::int64_t(t) * hidden, attending);
+             } else {
+-                project(gated, p.output, y, t, gemv_order);
++                project(gated, p.output, y, t, gemv_order, attention_tiled);
+             }
+             attention_tail(p, h, y, t, mlp_x);
+         }
+@@ -1675,7 +1697,7 @@
+         auto layer_scope   = workspace->scope();
+         auto* qkvg =
+             static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * qkvg_rows * 4).data);
+-        project(x, p.qkvg, qkvg, t);
++        project(x, p.qkvg, qkvg, t, false, attention_tiled);
+         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
+         const bool quantized = p.full && kv.quantized();
+         const bool seals     = p.full && kv.sealed();
+@@ -2079,7 +2101,7 @@
+             }
+             auto* qkvg =
+                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * qkvg_rows * 4).data);
+-            project(x, p.qkvg, qkvg, b, gemv_order);
++            project(x, p.qkvg, qkvg, b, gemv_order, attention_tiled);
+             auto* q =
+                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
+             kernels::QkvArgs qa;
+@@ -2716,11 +2738,26 @@
+             throw std::invalid_argument("Muse MLP tiling requires compatible rank-local SM70 weights");
+         }
+     }
++    std::array<std::vector<Weight>, 2> attention_weights;
++    bool tile_attention=true;
++    for(std::size_t r=0;tile_attention&&r<weights.size();++r) {
++        const RankBinding bind(device,r);
++        const auto& impl=r==0?*impl_:*peers_.at(r-1);
++        attention_weights[r]=impl.attention_tile_weights();
++        if(attention_weights[r].empty()) {tile_attention=false;break;}
++        auto all=weights[r];
++        all.insert(all.end(),attention_weights[r].begin(),attention_weights[r].end());
++        if(!ops::detail::sm70::supports_muse_mlp_tiles(all,true))tile_attention=false;
++    }
+     for (std::size_t r = 0; r < weights.size(); ++r) {
+         const RankBinding bind(device, r);
+         auto& impl = r == 0 ? *impl_ : *peers_.at(r - 1);
+         ops::detail::sm70::prepare_muse_mlp_tiles(weights[r], r, probe, impl.stream);
+         impl.mlp_tiled = true;
++        if(tile_attention) {
++            ops::detail::sm70::prepare_muse_attention_tiles(attention_weights[r],r,probe,impl.stream);
++            impl.attention_tiled=true;
++        }
+     }
+ }
+
+--- a/src/models/muse_glimmer/kernels.cu
++++ b/src/models/muse_glimmer/kernels.cu
+@@ -1,4 +1,5 @@
+ #include "models/muse_glimmer/kernels.h"
++#include "models/muse_glimmer/muse_sm70_k8v4.cuh"
+ #include "core/fractional_q4.cuh"
+
+ #include "core/pdl_arch.cuh"
+@@ -420,11 +421,12 @@
+            std::int64_t(slot) * p.scale_row;
+ }
+
++
+ // The paired grid owns exactly those splits with the same keys in both rows. A second
+ // grid handles the two causal tails and pairs that straddle a change of split size.
+ enum class SplitRows { Single, Pair, Remainder };
+
+-template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false>
++template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false,bool Packed = false>
+ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
+     ninfer::pdl::arch_enter();
+     constexpr int kRows = Mode == SplitRows::Pair ? 2 : 1;
+@@ -531,13 +533,15 @@
+             if constexpr (KC == KvCoding::F16) {
+                 *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = next;
+             } else {
+-                *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::chunk_decode<KC>(next);
++                if constexpr(Packed)*reinterpret_cast<uint4*>(&k_s[r][c * 8])=sm70::k8v4_packed_chunk<KC>(next);
++                else *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::chunk_decode<KC>(next);
+             }
+         } else {
+             if constexpr (VC == KvCoding::F16) {
+                 *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = next;
+             } else {
+-                *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::chunk_decode<VC>(next);
++                if constexpr(Packed)*reinterpret_cast<uint4*>(&v_s[r][c * 8])=sm70::k8v4_packed_chunk<VC>(next);
++                else *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::chunk_decode<VC>(next);
+             }
+         }
+         __syncthreads();
+@@ -861,9 +865,16 @@
+                                  decode_attention_kernel<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>,
+                                  args);
+     } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+-                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Nvfp4G16>,
+-                                 args);
++        constexpr auto key=KvCoding::Fp8Row, value=KvCoding::Nvfp4G16;
++#if defined(NINFER_TIER_VOLTA)
++        // Use the exact packed-half expansion only on the measured SM70
++        // build. Split geometry, query arithmetic and online softmax are
++        // unchanged; other architectures and formats retain their route.
++        ninfer::pdl::launch_arch(grid,kDecodeThreads,0,stream,
++            decode_attention_kernel<key,value,SplitRows::Single,false,true>,args);
++#else
++        ninfer::pdl::launch_arch(grid,kDecodeThreads,0,stream,decode_attention_kernel<key,value>,args);
++#endif
+     } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
+         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                  decode_attention_kernel<KvCoding::Mxfp8, KvCoding::Mxfp8>, args);
+--- /dev/null
++++ b/src/models/muse_glimmer/muse_sm70_k8v4.cuh
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "models/muse_glimmer/kv_format.h"
++#include "ops/kv_cache/row128_codec.cuh"
++
++namespace ninfer::models::muse_glimmer::kernels::sm70 {
++
++// SM70's halves are the attention loader's actual shared-memory boundary.
++// Replacing an exactly representable FP32 product followed by RNE FP16 with
++// a direct RNE FP16 multiply gives the same bits, not a new KV quantizer.
++// Keep the original vendor path for nonfinite encodings.
++template <KvCoding C>
++__device__ __forceinline__ uint4 k8v4_packed_chunk(uint4 w) {
++    uint4 out;
++    auto* h=reinterpret_cast<__half2*>(&out);
++    if constexpr(C==KvCoding::Fp8Row) {
++        auto bad=(__vcmpeq4(w.x&0x7f7f7f7fu,0x7f7f7f7fu)|
++                  __vcmpeq4(w.y&0x7f7f7f7fu,0x7f7f7f7fu));
++        if(bad||(w.z&0x7c00u)==0x7c00u)return ops::kv128::chunk_decode<C>(w);
++        const auto scale=__ushort_as_half(static_cast<unsigned short>(w.z));
++        const unsigned raw[2]={w.x,w.y};
++#pragma unroll
++        for(int i=0;i<4;++i)h[i]=ops::kv_cache_fp8_dequant_code2_to_half2(
++            static_cast<std::uint16_t>(raw[i/2]>>(16*(i&1))),scale);
++    } else {
++        static_assert(C==KvCoding::Nvfp4G16);
++        if(w.z>=127u)return ops::kv128::chunk_decode<C>(w);
++        const auto scale2=__hmul2(ops::kv_cache_fp8_code2_to_half2_x2m8(w.z|(w.z<<8)),
++                                    __float2half2_rn(256.0f));
++#pragma unroll
++        for(int i=0;i<4;++i)h[i]=__hmul2(
++            ops::kv_cache_e2m1x2_to_half2((w.x>>(8*i))&255u),scale2);
++    }
++    return out;
++}
++
++} // namespace ninfer::models::muse_glimmer::kernels::sm70
