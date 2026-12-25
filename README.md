@@ -48,10 +48,10 @@ all benchmark inputs below were text.
 
 | Workload | Input tokens | Avg. first token | Avg. decode | Best measured request |
 |---|---:|---:|---:|---:|
-| Code generation | 1,115 | 0.765 s | **142.4 tok/s** | **150.3 tok/s** |
-| Analysis / inventory checklist | 4,846 | 3.073 s | 128.3 tok/s | 132.0 tok/s |
+| Code generation | 1,115 | 0.760 s | **152.0 tok/s** | **160.6 tok/s** |
+| Analysis / inventory checklist | 4,846 | 3.058 s | 137.2 tok/s | 140.9 tok/s |
 
-**132.65 tok/s aggregate** across eight requests (three distinct prompts
+**141.66 tok/s aggregate** across eight requests (three distinct prompts
 and one exact repeat of each workload). The average/peak columns use the three
 distinct prompts per workload, with 0–160 shared-prefix cached tokens; the
 aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83.17%).
@@ -60,9 +60,9 @@ aggregate includes both repeats. DFlash2 accepted 1,566/1,883 drafted tokens (83
 
 | Input tokens | First token | Prefill | Decode | Total request |
 |---:|---:|---:|---:|---:|
-| 2,048 | 1.255 s | 1,678.4 tok/s | 75.8 tok/s | 4.602 s |
-| 16,384 | 10.005 s | 1,645.8 tok/s | 70.8 tok/s | 13.585 s |
-| 30,000 | 18.960 s | 1,587.6 tok/s | 71.3 tok/s | 22.515 s |
+| 2,048 | 1.255 s | 1,675.9 tok/s | 80.5 tok/s | 4.405 s |
+| 16,384 | 10.006 s | 1,645.2 tok/s | 75.0 tok/s | 13.385 s |
+| 30,000 | 18.964 s | 1,586.7 tok/s | 75.4 tok/s | 22.329 s |
 
 **1,048,576 tokens is the configured input-plus-output limit.** The longest
 input measured here was **30,000 tokens**, not a fully occupied 1M window.
