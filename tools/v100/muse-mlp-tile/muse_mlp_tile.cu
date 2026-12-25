@@ -518,6 +518,77 @@ public:
         return r;
     }
 
+
+    // The original sequence of independently projected 512-row tiles is the
+    // numerical contract of weight reuse. Include partial tails and BF16
+    // values outside FP16 in both tiles, on the actual rank-local matrices.
+    void compare_reuse(std::size_t rank, const char* projection) {
+        constexpr int maximum_tokens=1024;
+        DeviceBuffer reuse_x(std::size_t(w.k)*maximum_tokens*2);
+        DeviceBuffer reuse_y(std::size_t(w.n)*maximum_tokens*4);
+        WorkspaceArena work(workspace_bytes(w.n,w.k,maximum_tokens)+(std::size_t{96}<<20));
+        for (const auto c : {ProbeCase{513,false}, ProbeCase{769,false}, ProbeCase{1024,false},
+                             ProbeCase{1024,true}}) {
+            std::vector<std::uint16_t> host_x(std::size_t(w.k)*c.tokens);
+            std::uint32_t rnd=42;
+            for(auto& h:host_x) {
+                rnd=1664525u*rnd+1013904223u;
+                const float f=static_cast<float>(int((rnd>>20)&2047u)-1024)/256.0f;
+                h=std::uint16_t(std::bit_cast<std::uint32_t>(f)>>16);
+            }
+            if(c.saturated) {
+                host_x[w.k-1]=0x4800u;
+                host_x[std::size_t(512)*w.k]=0xc800u;
+                host_x.back()=0x4800u;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(reuse_x.p,host_x.data(),host_x.size()*2,
+                                        cudaMemcpyHostToDevice,stream));
+            const auto* bx=static_cast<const __nv_bfloat16*>(reuse_x.p);
+            auto* by=static_cast<float*>(reuse_y.p);
+            const auto invoke = [&](bool reuse) {
+                if(reuse) {
+                    const Tensor x(reuse_x.p,DType::BF16,{w.k,c.tokens});
+                    project_muse_mlp_reuse(x,w,by,work,stream);
+                } else {
+                    for(int first=0;first<c.tokens;first+=512) {
+                        const int cols=std::min(512,c.tokens-first);
+                        const Tensor x(const_cast<__nv_bfloat16*>(bx+std::int64_t(first)*w.k),DType::BF16,{w.k,cols});
+                        project_muse_mlp_tile_impl(x,w,by+std::int64_t(first)*w.n,nullptr,work,stream,true);
+                    }
+                }
+            };
+            const auto trial = [&](bool reuse) {
+                invoke(reuse);
+                float elapsed=0;
+                if(c.tokens==1024&&!c.saturated) {
+                    EventPair ev;
+                    CUDA_CHECK(cudaEventRecord(ev.a,stream));
+                    for(int i=0;i<5;++i)invoke(reuse);
+                    CUDA_CHECK(cudaEventRecord(ev.b,stream));
+                    CUDA_CHECK(cudaEventSynchronize(ev.b));
+                    CUDA_CHECK(cudaEventElapsedTime(&elapsed,ev.a,ev.b));
+                    elapsed*=200.0f;
+                }
+                std::vector<float> h(std::size_t(w.n)*c.tokens);
+                CUDA_CHECK(cudaMemcpyAsync(h.data(),by,h.size()*4,cudaMemcpyDeviceToHost,stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return std::pair{std::move(h),elapsed};
+            };
+            const auto [a,at]=trial(false);
+            const auto [b,bt]=trial(true);
+            std::size_t changed=0, nonfinite=0;double max_abs=0;
+            for(std::size_t i=0;i<a.size();++i) {
+                if(!std::isfinite(a[i])||!std::isfinite(b[i])){++nonfinite;continue;}
+                changed+=std::bit_cast<std::uint32_t>(a[i])!=std::bit_cast<std::uint32_t>(b[i]);
+                max_abs=std::max(max_abs,std::abs(double(a[i])-double(b[i])));
+            }
+            std::fprintf(stderr,"MUSE_REUSE_PROBE rank=%zu projection=%s n=%d k=%d m=%d saturated=%d "
+                         "a_us=%.3f b_us=%.3f changed=%zu nonfinite=%zu max_abs=%.9g\n",
+                         rank,projection,w.n,w.k,c.tokens,int(c.saturated),at,bt,changed,nonfinite,max_abs);
+            if(changed||nonfinite)throw std::runtime_error("Muse prefill reuse: numerical parity failed");
+        }
+    }
+
     void reference(bool tiled = false) {
         for (std::size_t i = 0; i < kCases.size(); ++i) { baseline[i] = run(kCases[i], tiled,false); }
     }
@@ -673,6 +744,68 @@ void project_muse_mlp_tile(const Tensor& input, const Weight& w, float* out, Wor
     project_muse_mlp_tile_impl(input,w,out,nullptr,workspace,stream,true);
 }
 
+void project_muse_mlp_reuse(const Tensor& input, const Weight& w, float* out,
+                            WorkspaceArena& workspace, cudaStream_t stream) {
+    constexpr int tile = 512;
+    if (input.ne[0] != w.k || input.ne[1] <= 0 || input.ne[1] > kWideColumns ||
+        input.dtype != DType::BF16 || input.data == nullptr || !input.is_contiguous() ||
+        input.ne[2] != 1 || input.ne[3] != 1 || out == nullptr) {
+        throw std::invalid_argument("Muse wide reuse projection geometry");
+    }
+    const int tokens = input.ne[1];
+    const auto* bf16 = static_cast<const __nv_bfloat16*>(input.data);
+    const auto separate = [&](int first, int count) {
+        const Tensor x(const_cast<__nv_bfloat16*>(bf16 + std::int64_t(first)*w.k),DType::BF16,{w.k,count});
+        project_muse_mlp_tile_impl(x,w,out+std::int64_t(first)*w.n,nullptr,workspace,stream,true);
+    };
+    const auto all_separate = [&] {
+        for(int first=0;first<tokens;first+=tile) separate(first,std::min(tile,tokens-first));
+    };
+    const int tail = tokens % tile;
+    const int wide = tail && !takes(tail) ? tokens-tail : tokens;
+    if (!takes(tile) || wide <= tile) { all_separate(); return; }
+    const int slab=slab_rows(w.n,w.k);
+    const auto act_bytes=activation_bytes(w.k,wide);
+    const auto weight_bytes=(std::size_t(slab)*w.k*sizeof(__half)+255)/256*256;
+    const auto plane_bytes=(std::size_t(slab)*tile*sizeof(float)+255)/256*256;
+    if(workspace.capacity()-workspace.used()<act_bytes+weight_bytes+plane_bytes+3*255) {
+        all_separate();return;
+    }
+    {
+        auto scope=workspace.scope();
+        auto* x=static_cast<__half*>(workspace.alloc_bytes(act_bytes).data);
+        auto* weights=static_cast<__half*>(workspace.alloc_bytes(weight_bytes).data);
+        auto* plane=static_cast<float*>(workspace.alloc_bytes(plane_bytes).data);
+        convert_activation(bf16,w.k,wide,x,stream);
+        const auto* flags=beyond_columns(x,w.k,wide);
+        constexpr int threads=256;
+        for(int row=0;row<w.n;row+=slab) {
+            const int count=std::min(slab,w.n-row);
+            const dim3 grid((w.k/8+threads-1)/threads,count);
+            muse_mlp_dequant_tiled<<<grid,threads,0,stream>>>(
+                static_cast<const std::uint8_t*>(w.qdata),static_cast<const std::uint8_t*>(w.scales),
+                row,w.k,weights);
+            CUDA_CHECK(cudaGetLastError());
+            for(int first=0;first<wide;first+=tile) {
+                const int cols=std::min(tile,wide-first);
+                gemm(weights,count,w.k,x+std::int64_t(first)*w.k,cols,plane,count,stream);
+                const Saturation sat{bf16+std::int64_t(first)*w.k,flags+first,w.k};
+                DestinationEpilogue epilogue;
+                epilogue.set[0]=Destination{nullptr,w.n,0,0,w.n,false,out+std::int64_t(first)*w.n};
+                epilogue.count=1;epilogue.factor=row_factor(w);
+                const dim3 eg((count+threads-1)/threads,cols);
+                epilogue_kernel<DestinationEpilogue><<<eg,threads,0,stream>>>(
+                    plane,weights,sat,count,cols,row,epilogue);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        static thread_local bool logged=false;
+        if(!logged){std::fprintf(stderr,"MUSE_PREFILL_REUSE_ENABLED tokens=%d tile=%d n=%d k=%d\n",
+                                tokens,tile,w.n,w.k);logged=true;}
+    }
+    if(wide<tokens) separate(wide,tokens-wide);
+}
+
 void project_muse_mlp_tile_bf16(const Tensor& input,const Weight& w,void* out,WorkspaceArena& work,
                               cudaStream_t stream) {
     project_muse_mlp_tile_impl(input,w,nullptr,static_cast<__nv_bfloat16*>(out),work,stream,false);
@@ -788,6 +921,7 @@ void prepare_muse_mlp_tiles(std::span<const Weight> weights, std::size_t rank, b
             p.reference(true);
             group_probe_enabled=true;
             p.compare(rank,i==0?"gate_up":"down",true,"MUSE_FAST_PROBE");
+            p.compare_reuse(rank,i==0?"gate_up":"down");
         } else {
             repack(w, check_geometry(w), scratch, stream);
         }
@@ -812,6 +946,7 @@ void prepare_muse_attention_tiles(std::span<const Weight> weights,std::size_t ra
             p.reference();
             repack(w,check_geometry(w),scratch,stream);
             p.compare(rank,i==0?"qkvg":"output",true,"MUSE_ATTN_TILE_PROBE");
+            p.compare_reuse(rank,i==0?"qkvg":"output");
         } else repack(w,check_geometry(w),scratch,stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));

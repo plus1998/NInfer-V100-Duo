@@ -128,8 +128,12 @@ if cmp -s -n 8 -- "${artifact}" <(printf 'NINFER\0\4'); then
         case "${requested_context,,}" in
             ""|1048576|1024k|1m)
                 muse_split=3,7
-                if "$draft_given" && [[ "$draft_tokens" == 4 ]]; then muse_split=3,5; fi
-                muse_profile=(--prefill-chunk 512 --tensor-split "$muse_split" --embedding-residency host) ;;
+                muse_chunk=512
+                if "$draft_given" && [[ "$draft_tokens" == 4 ]]; then
+                    muse_split=3,5
+                    muse_chunk=1024
+                fi
+                muse_profile=(--prefill-chunk "$muse_chunk" --tensor-split "$muse_split" --embedding-residency host) ;;
         esac
     fi
     exec "${muse_executable}" "${artifact}" \

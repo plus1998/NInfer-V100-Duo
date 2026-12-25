@@ -141,6 +141,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port",type=int,default=8080)
     parser.add_argument("--expected-power",type=float,default=300)
+    parser.add_argument("--prefill-chunk",type=int,choices=(512,1024),default=1024)
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--token-proof",type=Path,help="Optional synthetic per-visible-token records")
     args=parser.parse_args();b=Bench(args.port,args.expected_power)
@@ -149,7 +150,7 @@ def main():
     with b.get("/v1/models") as f:info=json.load(f)["data"][0]
     settings=info["status"]["args"]
     expected={"--devices":"0,1","--max-context":"1048576","--kv-dtype":"k8v4","--tensor-split":"3,5",
-              "--prefill-chunk":"512","--embedding-residency":"host","--max-concurrency":"1",
+              "--prefill-chunk":str(args.prefill_chunk),"--embedding-residency":"host","--max-concurrency":"1",
               "--spec":"dflash2","--draft-tokens":"4","--vision-max-merged":"512",
               "--tensor-parallel-transport":"peer-write","--host":"127.0.0.1"}
     for k,v in expected.items():

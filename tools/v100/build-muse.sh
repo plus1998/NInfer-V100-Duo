@@ -20,6 +20,7 @@ readonly tile_patch="$here/muse-sm70-mlp-tile.patch"
 readonly tile_default_patch="$here/muse-sm70-mlp-default.patch"
 readonly parallel_patch="$here/muse-sm70-parallel-decode.patch"
 readonly attention_patch="$here/muse-sm70-attention.patch"
+readonly prefill_patch="$here/muse-sm70-prefill.patch"
 readonly nvcc="${NINFER_MUSE_NVCC:-/usr/local/cuda-12.9/bin/nvcc}"
 
 die() { printf 'build-muse: %s\n' "$*" >&2; exit 1; }
@@ -67,20 +68,24 @@ apply_profile_patch() {
 }
 # Later supplemental patches change the context of earlier ones. A final
 # source verifies the newest patch directly; a partially built source first
-# completes the preceding pipeline, then applies the attention patch.
+# completes the preceding pipeline, then applies the prefill patch.
 if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
-    --directory "$source" --input "$attention_patch" >/dev/null; then
+    --directory "$source" --input "$prefill_patch" >/dev/null; then
     if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
-        --directory "$source" --input "$parallel_patch" >/dev/null; then
-        apply_profile_patch "$patch_file"
+        --directory "$source" --input "$attention_patch" >/dev/null; then
         if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
-            --directory "$source" --input "$tile_default_patch" >/dev/null; then
-            apply_profile_patch "$tile_patch"
-            apply_profile_patch "$tile_default_patch"
+            --directory "$source" --input "$parallel_patch" >/dev/null; then
+            apply_profile_patch "$patch_file"
+            if ! patch --batch --reverse --fuzz=0 --dry-run --strip=1 \
+                --directory "$source" --input "$tile_default_patch" >/dev/null; then
+                apply_profile_patch "$tile_patch"
+                apply_profile_patch "$tile_default_patch"
+            fi
+            apply_profile_patch "$parallel_patch"
         fi
-        apply_profile_patch "$parallel_patch"
+        apply_profile_patch "$attention_patch"
     fi
-    apply_profile_patch "$attention_patch"
+    apply_profile_patch "$prefill_patch"
 fi
 # Install standalone source modules into the pinned backend only. Preserve file
 # times on rebuilds that do not change these objects.

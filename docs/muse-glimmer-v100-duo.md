@@ -41,7 +41,8 @@ The launcher selects the backend by the artifact header. Defaults for Muse are
 two devices (0,1), peer-write transport, FP16 KV with 32,768 context, one
 request and drafting off. Selecting --kv-dtype k8v4 changes the default
 context to 1,048,576 tokens, with 512-token prefill chunks, a 3:7 MLP split
-(3:5 with DFlash2 K4), and host-resident token embeddings. Other KV profiles and Qwen are unchanged.
+and host-resident token embeddings. DFlash2 K4 uses the 3:5 split and
+1,024-token prefill chunks instead. Other KV profiles and Qwen are unchanged.
 An explicit --max-context still overrides the default.
 
 The default listener is 127.0.0.1:8080. GET / serves the embedded WebUI.
@@ -138,14 +139,28 @@ uses the available fixed workspace, without allocating more resident GPU
 memory. Other widths, geometries, library versions, captured graphs and
 insufficient workspace retain the standard projection.
 
+The single-request SM70 1,024-token path retains independent 512-token
+numerical tiles for attention and projections. A decoded NVFP4 weight slab
+can be reused across the tiles without changing each tile's FP16/FP32 GEMM,
+saturation correction, or causal attention window. Its full-attention
+visibility masks occupy one bit per position; the FlashAttention kernel
+restores the exact FP16 0/-infinity values in its shared tile. This also
+supports branch masks and reduces the full-mask allocation while leaving
+the K8V4 cache and configured context capacity intact. The original dense
+kernel is a separate compile-time route.
+
 Reproduce the documented synthetic decode and fixed uncached context
 benchmarks through an idle loopback instance, at the power limit explicitly
 chosen for the comparison:
 
     python3 tools/v100/bench_muse_decode.py --port 18093 --expected-power 300 --output muse-decode.json
-    python3 tools/v100/bench_muse_1m_serving.py --port 18093 --interleaved --output muse-context.json
+    python3 tools/v100/bench_muse_1m_serving.py --port 18093 --interleaved --include-64k --output muse-context.json
 
 The scripts do not change GPU power policy or start/stop the server.
+With both GPUs idle, the independent synthetic dense/packed mask and FP32
+attention equivalence test can be linked against the completed Muse build:
+
+    python3 tools/v100/check_muse_packed_mask.py
 
 ### Isolated target projection layout validation
 
@@ -198,7 +213,7 @@ script doesn't start, stop or reconfigure any process.
     python3 tools/v100/bench_muse_mlp_tile.py measure --port 18093 --mode A \
       --server-log muse-tile-a.log --output muse-tile-a.json
 
-    # B: repack, with 52 fail-closed tests of real SM70 projection outputs at startup.
+    # B: repack, with 52 fail-closed layout tests plus wide weight-reuse checks at startup.
     NINFER_EXPERIMENT_MUSE_MLP_TILE=1 NINFER_EXPERIMENT_MUSE_MLP_TILE_PROBE=1 \
       tools/v100/ninfer-v100-duo.sh \
       model="$MODEL" draft-tokens=4 --kv-dtype k8v4 --tensor-split 3,7 --vision --vision-max-merged 512 \

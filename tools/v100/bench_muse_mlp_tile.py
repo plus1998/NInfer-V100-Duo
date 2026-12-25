@@ -152,6 +152,21 @@ def check_probes(log, mode):
     }
     if len(cases) != len(expected) or records != expected:
         raise RuntimeError("B did not complete all real-weight FP32 bitwise comparisons")
+    reuse = [row for row in lines if row.startswith("MUSE_REUSE_PROBE ")]
+    reuse_records = {
+        tuple(re.search(r"rank=(\d+) projection=(\w+) .* m=(\d+) saturated=(\d+)", row).groups())
+        for row in reuse if "changed=0 nonfinite=0 max_abs=0" in row
+    }
+    projections = ("gate_up", "down")
+    if any(row.startswith("MUSE_ATTN_TILE_ENABLED ") for row in lines):
+        projections += ("qkvg", "output")
+    expected_reuse = {
+        (rank, projection, str(m), str(saturated))
+        for rank in ("0", "1") for projection in projections
+        for m, saturated in ((513, 0), (769, 0), (1024, 0), (1024, 1))
+    }
+    if len(reuse) != len(expected_reuse) or reuse_records != expected_reuse:
+        raise RuntimeError("B did not complete exact wide weight-reuse comparisons")
     return len(records)
 
 

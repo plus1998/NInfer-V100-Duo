@@ -40,14 +40,14 @@ def fingerprint(data):
     return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
 
 
-def expected_profile(b):
+def expected_profile(b, prefill_chunk=1024):
     health = b.get("/health")
     m = b.get("/v1/models")["data"][0]
     f = m["status"]["args"]
     expected = {
         "--devices": "0,1", "--tensor-parallel-transport": "peer-write",
         "--max-context": str(CONTEXT), "--kv-dtype": "k8v4",
-        "--tensor-split": "3,5", "--prefill-chunk": "512",
+        "--tensor-split": "3,5", "--prefill-chunk": str(prefill_chunk),
         "--embedding-residency": "host", "--max-concurrency": "1",
         "--spec": "dflash2", "--draft-tokens": "4", "--vision-max-merged": "512",
         "--host": "127.0.0.1",
@@ -120,9 +120,9 @@ def one(b, model, tokens, output, phase):
                "temperature": 0, "seed": 42, "cache_prompt": False, "ignore_eos": True,
                "stream": True, "return_tokens": True,
                "response_fields": ["stop", "tokens_predicted", "tokens_evaluated", "tokens_cached", "timings", "tokens"]}
-    http = HTTPConnection("127.0.0.1", b.port, timeout=36)
+    http = HTTPConnection("127.0.0.1", b.port, timeout=140 if len(tokens) >= 65536 else 36)
     start = time.perf_counter()
-    deadline = start + (35 if len(tokens) >= 30000 else 26)
+    deadline = start + (130 if len(tokens) >= 65536 else 35 if len(tokens) >= 30000 else 26)
     http.connect()
     own_socket = http.sock
     ended = threading.Event()
@@ -237,19 +237,23 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", default=8080, type=int)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--prefill-chunk", type=int, choices=(512,1024), default=1024)
     p.add_argument("--smoke", action="store_true", help="Only run one bounded 256-input/16-output probe")
+    p.add_argument("--include-64k", action="store_true",
+                   help="Also run one cold 65,536-input/32-output sample")
     p.add_argument("--interleaved", action="store_true",
                    help="Warm every shape, then interleave the 3/3/2 fixed-context samples")
     args = p.parse_args()
-    if args.smoke and args.interleaved:
-        p.error("--smoke and --interleaved are mutually exclusive")
+    if args.smoke and (args.interleaved or args.include_64k):
+        p.error("--smoke cannot be combined with --interleaved or --include-64k")
     b = native.Bench(args.port)
-    model, version = expected_profile(b)
+    model, version = expected_profile(b, args.prefill_chunk)
     shapes = ((256, 0, 1),) if args.smoke else SHAPES
-    inputs = corpus(b, model, [q[0] for q in shapes])
+    sizes = [q[0] for q in shapes] + ([65536] if args.include_64k else [])
+    inputs = corpus(b, model, sizes)
     report = {"utc_start": stamp(), "server": version, "model": model,
               "profile": {"max_context": CONTEXT, "kv": "k8v4", "sliding_kv": "fp16", "tensor_split": [3,5],
-                          "prefill_chunk": 512, "embedding_residency": "host", "draft_tokens": 4,
+                          "prefill_chunk": args.prefill_chunk, "embedding_residency": "host", "draft_tokens": 4,
                           "vision_max_merged": 512, "max_concurrency": 1, "scope": "single idle loopback SSE"},
               "method": {"endpoint": "/completion", "corpus": TAG, "cache_prompt": False, "ignore_eos": True,
                          "seed": 42, "temperature": 0, "timing": "per-request engine timings plus client first SSE text",
@@ -270,6 +274,9 @@ def main():
         schedule = [(goal, phase, 16 if args.smoke else 32 if phase == "warmup" else OUTPUT_TOKENS)
                     for goal, warmups, reps in shapes
                     for phase in ["warmup"] * warmups + ["measured"] * reps]
+    if args.include_64k:
+        schedule.append((65536,"long",32))
+        report["method"].update(long_context_input_tokens=65536,long_context_output_tokens=32)
     save()
     try:
         for goal, phase, count in schedule:
